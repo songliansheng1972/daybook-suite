@@ -9,6 +9,7 @@
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -220,27 +221,66 @@ def main():
         check('100 并发行号唯一', len({r['line'] for r in results}) == 100)
         check('卷尾无半行', open(demo, 'rb').read().endswith(b'\n'))
 
-        # 8. 第二实例起不来（双锁）
-        p2 = subprocess.Popen([sys.executable, WATCHD, '--config', cfg_path],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            rc2 = p2.wait(10)
-        except subprocess.TimeoutExpired:
-            p2.kill()
-            rc2 = 0
-        check('第二实例被锁挡住', rc2 != 0, rc2)
+        # 8. 第二实例起不来（双锁）：同配置走额外锁；去掉 lock_file 走根目录锁
+        def try_second(cfg_file, tag):
+            log2 = os.path.join(tmp, 'second-%s.log' % tag)
+            p2 = subprocess.Popen([sys.executable, WATCHD, '--config', cfg_file],
+                                  stdout=open(log2, 'wb'), stderr=subprocess.STDOUT)
+            try:
+                rc = p2.wait(10)
+            except subprocess.TimeoutExpired:
+                p2.kill()
+                rc = 0
+            txt = open(log2, encoding='utf-8', errors='replace').read()
+            return rc, txt
+
+        rc2, txt2 = try_second(cfg_path, 'both')
+        check('第二实例（额外锁）被挡且报 E_ALREADY_RUNNING',
+              rc2 == 2 and 'E_ALREADY_RUNNING' in txt2, (rc2, txt2.strip()[-120:]))
+        check('被挡后第一实例仍可服务', wc.request(ns, {'op': 'ping'})['ok'])
+        cfg_no_lock = dict(cfg)
+        cfg_no_lock.pop('lock_file', None)
+        cfg_no_lock['socket'] = os.path.join(tmp, 'second.sock')
+        cfg_no_lock['journal'] = os.path.join(tmp, 'second.idem.jsonl')
+        cfg_no_lock['repair_journal'] = os.path.join(tmp, 'second.repair.jsonl')
+        cfg_no_lock_path = os.path.join(tmp, 'watchd-nolock.json')
+        with open(cfg_no_lock_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg_no_lock, f, ensure_ascii=False)
+        rc3, txt3 = try_second(cfg_no_lock_path, 'root')
+        check('第二实例（仅根目录锁）也被挡',
+              rc3 == 2 and 'E_ALREADY_RUNNING' in txt3, (rc3, txt3.strip()[-120:]))
+        check('两次被挡后第一实例仍可服务', wc.request(ns, {'op': 'ping'})['ok'])
 
         # 9. kill -9 → 重启 → 续写不撞号、旧字节不动
         before = open(yj, 'rb').read()
         last = append(ns, 'yj', '报', '死前', '皮特', 'before-kill')
+        size_before = os.path.getsize(yj)
+        print('READ KILL9 pre no=%s size=%s' % (last['no'], size_before))
         p.send_signal(signal.SIGKILL)
         p.wait()
         p, log = start_daemon(tmp, cfg_path)
         after = append(ns, 'yj', '报', '重启后', '皮特', 'after-restart')
+        now = open(yj, 'rb').read()
+        heads = re.findall(r'^\[#(\d+)\]', now.decode('utf-8'), re.M)
+        print('READ KILL9 post no=%s size=%s prefix_ok=%s heads_unique=%s'
+              % (after['no'], len(now), now.startswith(before),
+                 len(heads) == len(set(heads))))
         check('重启后条号递增', after['no'] == last['no'] + 1,
               (after['no'], last['no']))
-        check('旧字节未改', open(yj, 'rb').read().startswith(before))
-        check('重启后卷尾完整', open(yj, 'rb').read().endswith(b'---\n'))
+        check('旧字节未改', now.startswith(before))
+        check('重启后无重号', len(heads) == len(set(heads)), heads)
+        check('重启后卷尾完整', now.endswith(b'---\n'))
+
+        # 10. 死前预留的票，重启后不得被复用
+        t3 = wc.request(ns, {'op': 'reserve', 'volume': 'yj', 'author': '皮特',
+                             'title': '死前留票'})
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        p, log = start_daemon(tmp, cfg_path)
+        after2 = append(ns, 'yj', '报', '票后重启', '皮特', 'after-ticket')
+        print('READ KILL9 ticket=%s next_no=%s' % (t3['ticket'], after2['no']))
+        check('死前票号不被复用', after2['no'] == t3['ticket'] + 1,
+              (after2['no'], t3['ticket']))
     finally:
         try:
             p.send_signal(signal.SIGTERM)
