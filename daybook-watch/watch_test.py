@@ -979,6 +979,36 @@ def test_truncated_only_intent_self_heal():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_journal_write_error_code():
+    """终态账写失败：明确 E_JOURNAL_WRITE（退出码 6），文案说清可原 idem 重试，不泄路径。"""
+    import watchd
+    from watch_proto import exit_code
+    w = watchd.Writer.__new__(watchd.Writer)
+    w.finalized = {}
+    w.journal_chain = ['', 'abc']
+
+    class T:
+        def append_f(self, rec):
+            raise OSError(28, 'No space left on device', '/secret/path/.值守端.终态账.jsonl')
+
+    w.terminal = T()
+
+    class V:
+        name = 'yj'
+
+    code = msg = ''
+    try:
+        w._finalize(V(), {'seq': 1, 'idem': 'x' * 32}, 'aborted', 'test')
+    except watchd.WatchError as exc:
+        code, msg = exc.code, exc.message
+    print('READ JOURNALWRITE code=%s exit=%s leak=%s msg=%s'
+          % (code, exit_code(code), '/secret/path' in msg, msg))
+    check('终态账写失败码为 E_JOURNAL_WRITE', code == 'E_JOURNAL_WRITE', code)
+    check('退出码 6', exit_code(code) == 6, exit_code(code))
+    check('文案说清本次未落条可原 idem 重试', '本次未落条' in msg and '原 idem' in msg, msg)
+    check('不泄漏 OSError 路径', '/secret/path' not in msg, msg)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1177,6 +1207,7 @@ def main():
     test_forged_abort_not_masking()
     test_repair_legacy_f()
     test_truncated_only_intent_self_heal()
+    test_journal_write_error_code()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

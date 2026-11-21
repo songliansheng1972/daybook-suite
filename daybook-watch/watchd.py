@@ -864,11 +864,17 @@ class Writer(threading.Thread):
         if not (0 < seq < len(self.journal_chain)):
             raise WatchError('E_LEDGER_INTEGRITY',
                              '意图 #%d 缺账内行号，无法写终态' % seq)
-        self.terminal.append_f({
-            't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
-            'seq': seq, 'intent_sha': self.journal_chain[seq],
-            'state': state, 'at': _now_iso(), 'why': str(why)[:120],
-        })
+        try:
+            self.terminal.append_f({
+                't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
+                'seq': seq, 'intent_sha': self.journal_chain[seq],
+                'state': state, 'at': _now_iso(), 'why': str(why)[:120],
+            })
+        except OSError as exc:
+            raise WatchError(
+                'E_JOURNAL_WRITE',
+                '终态账写入失败（%s）：本次未落条，可用原 idem 重试'
+                % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
         self.finalized[seq] = state
 
     def _commit_receipt(self, vs, rec):
