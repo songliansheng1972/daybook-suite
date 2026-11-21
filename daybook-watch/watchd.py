@@ -101,26 +101,41 @@ class Journal:
 
     def __init__(self, path):
         self.path = path
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        # O_RDWR：读/截尾也走这个 fd（pread/ftruncate），不按路径重开。
-        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-        _fsync_dir(d or '.')          # 目录项落盘：掉电后「账整份消失」的概率面
+        self.dir = os.path.dirname(path)
+        if self.dir:
+            os.makedirs(self.dir, exist_ok=True)
+        # 只打开已有文件：缺失不 O_CREAT。拒启路径必须零改动（含目录项），
+        # 新文件只在真正要写时由 _ensure_fd 创建。
+        # Open existing only; never create here so a refused startup writes nothing.
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_APPEND)
+        except FileNotFoundError:
+            self.fd = None
+
+    def _ensure_fd(self):
+        if self.fd is not None:
+            return self.fd
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        _fsync_dir(self.dir or '.')   # 目录项落盘：掉电后「账整份消失」的概率面
+        return self.fd
 
     def append(self, rec):
         raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
         self.append_raw(raw)
 
     def append_raw(self, raw):
-        os.write(self.fd, raw + b'\n')
-        os.fsync(self.fd)
+        fd = self._ensure_fd()
+        os.write(fd, raw + b'\n')
+        os.fsync(fd)
 
     def close(self):
+        if self.fd is None:
+            return
         try:
             os.close(self.fd)
         except OSError:
             pass
+        self.fd = None
 
 
 class TerminalJournal(Journal):
@@ -478,6 +493,11 @@ class Writer(threading.Thread):
         self.vol_end = {}          # 恢复后每卷可核对的最后落点（含作废意图的 pre）
         self.plans = {}            # 待截清单：全部对账通过后才执行 ftruncate
         self.plan_end = {}         # 按待截清单模拟出的卷长
+        self.pending_term = []     # 待写 F：全部对账通过后才落终态缓存
+        self.journal_cut = None    # 主账尾残片待截到该偏移（对账通过后才执行）
+        self.journal_pad_nl = False
+        self.term_cut = None       # 终态缓存尾残片待截到该偏移
+        self.term_pad_nl = False
         self.gate = None
         self.journal = None
         self.terminal = None
@@ -576,13 +596,14 @@ class Writer(threading.Thread):
         self._load_terminal(by_seq)
         for vs in self.volumes.values():
             vs.rel = vs.root.rel_of(vs.path, 'watchd')
-            self._ensure_file(vs)
-            self._ensure_legacy_head(vs)
+            self._ensure_file(vs, bool(intents.get(vs.name)))
             self._scan(vs)
             self._recover(vs, intents.get(vs.name, []), aborted)   # 只读：只算不截
             self._load_header(vs)
         self._verify_journal_anchors()                             # 全部对账通过
+        self._apply_writes()                                       # 收尾：主账/缓存尾修复+F
         for vs in self.volumes.values():
+            self._ensure_legacy_head(vs)                           # 空号卷卷首（对账后）
             self._apply_plans(vs)                                  # 此时才允许 ftruncate
             self._scan(vs)
         for vs in self.volumes.values():
@@ -651,10 +672,7 @@ class Writer(threading.Thread):
         intents, tickets, aborted = {}, {}, set()
         path = self.cfg['journal']
         fd = self.journal.fd
-        try:
-            size = os.fstat(fd).st_size
-        except OSError:
-            size = 0
+        size = os.fstat(fd).st_size if fd is not None else 0
         data = os.pread(fd, size, 0) if size else b''
         self.journal_count, self.journal_head, self.journal_chain = 0, '', ['']
         if not data:
@@ -680,29 +698,37 @@ class Writer(threading.Thread):
                 rec, nxt_hash, nxt_chained = self._journal_take(
                     path, lineno, tail, prev_hash, chained)
             except WatchError as exc:
-                self._truncate_journal(valid_end, lineno, str(exc))
+                # 只登记待截：拒启路径上主账一个字都不写，收尾阶段（_apply_writes）才截。
+                self.journal_cut = valid_end
+                self._journal_tail_reason = (lineno, str(exc))
             else:
                 chain.append(nxt_hash)
                 self._journal_index(intents, tickets, aborted, rec, lineno)
-                os.write(fd, b'\n')
-                os.fsync(fd)
-                sys.stderr.write('⚠ 幂等账末行缺换行，已补齐：%s 第 %d 行\n'
-                                 % (path, lineno))
+                self.journal_pad_nl = True
         self.journal_count, self.journal_head = len(chain) - 1, chain[-1]
         self.journal_chain = chain
         # 锚点是「卷首头写下时」的账形；恢复期不再往主账追加任何记录，快照与实时一致。
         self.journal_count_load, self.journal_chain_load = len(chain) - 1, list(chain)
-        self.journal_size_load = os.fstat(fd).st_size
+        self.journal_size_load = size
         return intents, tickets, aborted
 
-    def _truncate_journal(self, end, lineno, why):
-        size = os.fstat(self.journal.fd).st_size
-        if size != end:
-            os.ftruncate(self.journal.fd, end)
-            os.fsync(self.journal.fd)
-        sys.stderr.write('⚠ 幂等账尾行不完整：%s 第 %d 行（%s），已自动截回 %d B'
-                         '（不可达态，可自动修复；显式处理：watch_client.py repair）\n'
-                         % (self.cfg['journal'], lineno, why, end))
+    def _apply_journal_tail(self):
+        """收尾：主账尾残片截回 / 缺换行补齐（对账全部通过后才执行）。"""
+        if self.journal_cut is not None:
+            lineno, why = self._journal_tail_reason
+            size = os.fstat(self.journal.fd).st_size
+            if size != self.journal_cut:
+                os.ftruncate(self.journal.fd, self.journal_cut)
+                os.fsync(self.journal.fd)
+            sys.stderr.write('⚠ 幂等账尾行不完整：%s 第 %d 行（%s），已自动截回 %d B'
+                             '（不可达态，可自动修复；显式处理：watch_client.py repair）\n'
+                             % (self.cfg['journal'], lineno, why, self.journal_cut))
+        elif self.journal_pad_nl:
+            fd = self.journal._ensure_fd()
+            os.write(fd, b'\n')
+            os.fsync(fd)
+            sys.stderr.write('⚠ 幂等账末行缺换行，已补齐：%s 第 %d 行\n'
+                             % (self.cfg['journal'], self.journal_count))
 
     def _journal_append(self, rec):
         rec = dict(rec)
@@ -724,7 +750,7 @@ class Writer(threading.Thread):
         self.terminal_chain = ['']
         path = self.cfg['terminal']
         fd = self.terminal.fd
-        size = os.fstat(fd).st_size
+        size = os.fstat(fd).st_size if fd is not None else 0
         data = os.pread(fd, size, 0) if size else b''
         if not data:
             self.terminal.head = ''
@@ -747,16 +773,14 @@ class Writer(threading.Thread):
             try:
                 rec = self._take_terminal(path, lineno, tail, prev)
             except WatchError:
-                os.ftruncate(fd, valid_end)
-                os.fsync(fd)
-                sys.stderr.write('⚠ 终态账末行残缺，已截回 %d B（终态可重算，不影响已回执字节）\n'
-                                 % valid_end)
+                # 只登记待截：对账不过时终态缓存一个字都不写（拒启＝零改动）。
+                self.term_cut = valid_end
+                self._term_cut_lineno = lineno
             else:
                 prev = sha256_hex(tail)
                 self.terminal_chain.append(prev)
                 self._bind_terminal(rec, by_seq, path, lineno)
-                os.write(fd, b'\n')
-                os.fsync(fd)
+                self.term_pad_nl = True
         self.terminal.head = prev
         self.terminal.count = len(self.terminal_chain) - 1
         self._verify_terminal_anchor()
@@ -864,16 +888,23 @@ class Writer(threading.Thread):
                 '可执行 watch_client.py repair --rebuild-term 备份后重建' % (idx, seq))
         self.finalized[seq] = rec.get('state') or 'aborted'
 
-    def _ensure_file(self, vs):
+    def _ensure_file(self, vs, has_intents=False):
         """建卷并握住持久只读 fd：扫描/恢复/读尾/自检都走这个句柄，不按路径重开。
         用 O_RDONLY 是因为闸常态把号卷封成 444；写窗口内的写句柄单独在闸内开。
+        ★ 卷文件缺失：账上有意图 ⇒ 拒启（零字节改动，连空文件都不建）；无意图才新建。
         Create the volume and hold one persistent read-only fd: scan/recover/tail/self-check all
         go through it, never reopened by path. O_RDONLY because the gate usually seals numbered
-        volumes to 444; the write-capable fd is opened separately inside the gate window."""
+        volumes to 444; the write-capable fd is opened separately inside the gate window.
+        ★ Missing volume: refuse if intents exist (zero write, not even an empty file)."""
         dfd, name = vs.root._fd, vs.rel.parts[-1]
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
         except FileNotFoundError:
+            if has_intents:
+                raise WatchError(
+                    'E_LEDGER_INTEGRITY',
+                    '卷 %s 文件缺失，但账上有意图——疑似回执后被删，零字节改动，拒启交人'
+                    % vs.name)
             os.close(os.open(name, os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=dfd))
             _fsync_dir(vs.dir)
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
@@ -973,10 +1004,13 @@ class Writer(threading.Thread):
                               'at': _now_iso(), 'why': str(why)[:200]})
 
     def _finalize(self, vs, rec, state, why):
-        """给一条被处理的意图写终态（**独立终态缓存**，append-only + fsync）。
+        """登记一条意图终态（**独立终态缓存**）：只入内存待写队列，不碰任何文件。
+        ★ 拒启＝零改动：F 与锚点统一在 `_apply_writes` 写——只在全部对账通过后才落盘。
         终态账只是派生缓存，用于下次启动跳过重算；丢失时由主账意图 + 卷上字节重算。
         F 记录不写进幂等账，故永不占据意图的行号空间；`seq` + `intent_sha` 绑定到具体行。
-        Terminal states are a derived cache (skip recompute next boot), never evidence."""
+        Queue the terminal state in memory. F rows and anchors are written only in
+        `_apply_writes`, i.e. after every reconciliation passed (a refused startup writes
+        nothing). The terminal ledger is a derived cache, never evidence."""
         seq = int(rec.get('seq') or 0)
         cur = self.finalized.get(seq)
         if cur == state:
@@ -988,22 +1022,11 @@ class Writer(threading.Thread):
         if not (0 < seq < len(self.journal_chain)):
             raise WatchError('E_LEDGER_INTEGRITY',
                              '意图 #%d 缺账内行号，无法写终态' % seq)
-        try:
-            self.terminal.append_f({
-                't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
-                'seq': seq, 'intent_sha': self.journal_chain[seq],
-                'state': state, 'at': _now_iso(), 'why': str(why)[:120],
-            })
-            # 外部锚点：条数 + 链头。掉电/丢行后据此判断「终态账被截短」。
-            self.terminal_anchor.append({
-                't': 'TA', 'count': self.terminal.count,
-                'head': self.terminal.head, 'at': _now_iso(),
-            })
-        except OSError as exc:
-            raise WatchError(
-                'E_JOURNAL_WRITE',
-                '终态账写入失败（%s）：本次未落条，可用原 idem 重试'
-                % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
+        self.pending_term.append({
+            't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
+            'seq': seq, 'intent_sha': self.journal_chain[seq],
+            'state': state, 'at': _now_iso(), 'why': str(why)[:120],
+        })
         self.finalized[seq] = state
 
     def _commit_receipt(self, vs, rec):
@@ -1133,6 +1156,37 @@ class Writer(threading.Thread):
         # 若只看 receipts 会得到「未知」，反而把自己刚修好的卷判成异常拒启。
         self.vol_end[vs.name] = cursor
         self.plan_end[vs.name] = size
+
+    def _apply_writes(self):
+        """全部对账通过后的收尾写：主账尾修复 → 终态缓存尾修复 → 逐条 F + 锚点。
+        拒启路径永远走不到这里；进入这里之前的任何失败都保证零字节改动。
+        Final writes after every reconciliation passed: intent-journal tail repair, terminal
+        cache tail repair, then F rows plus their anchors. A refused startup never gets here."""
+        self._apply_journal_tail()
+        if self.term_cut is not None:
+            if self.terminal.fd is not None:
+                os.ftruncate(self.terminal.fd, self.term_cut)
+                os.fsync(self.terminal.fd)
+            sys.stderr.write('⚠ 终态账末行残缺，已截回 %d B（终态可重算，不影响已回执字节）\n'
+                             % self.term_cut)
+        elif self.term_pad_nl:
+            fd = self.terminal._ensure_fd()
+            os.write(fd, b'\n')
+            os.fsync(fd)
+        try:
+            for rec in self.pending_term:
+                self.terminal.append_f(rec)
+                # 外部锚点：条数 + 链头。掉电/丢行后据此判断「终态账被截短」。
+                self.terminal_anchor.append({
+                    't': 'TA', 'count': self.terminal.count,
+                    'head': self.terminal.head, 'at': _now_iso(),
+                })
+        except OSError as exc:
+            raise WatchError(
+                'E_JOURNAL_WRITE',
+                '终态账写入失败（%s）：本次未落条，可用原 idem 重试'
+                % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
+        self.pending_term = []
 
     def _apply_plans(self, vs):
         """全部对账通过后才执行：截尾 + 留痕。Truncate only after all checks passed."""

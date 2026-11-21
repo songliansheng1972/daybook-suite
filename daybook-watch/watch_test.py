@@ -559,6 +559,22 @@ def _vol_stats(path):
     return len(data), data.count(b'---\n')
 
 
+def _snap_dir(path):
+    """目录快照：文件清单 + 大小 + mtime_ns + sha256（外加目录自身 mtime）。
+    Directory snapshot: name list, size, mtime_ns and sha256 per file, plus the dir mtime."""
+    st = os.stat(path)
+    rows = [('<dir>', st.st_mtime_ns)]
+    for name in sorted(os.listdir(path)):
+        p = os.path.join(path, name)
+        s = os.lstat(p)
+        if os.path.isdir(p):
+            rows.append((name, 'dir', s.st_mtime_ns))
+        else:
+            with open(p, 'rb') as f:
+                rows.append((name, s.st_size, s.st_mtime_ns, sha256_hex(f.read())))
+    return rows
+
+
 def _append_fake_intent(cfg, rec):
     """手工补一条意图（保持 _prev 链），模拟「意图已 fsync、卷只写了一半」。"""
     j = cfg['journal']
@@ -993,12 +1009,18 @@ def test_truncated_only_intent_self_heal():
 
 
 def test_journal_write_error_code():
-    """终态账写失败：明确 E_JOURNAL_WRITE（退出码 6），文案说清可原 idem 重试，不泄路径。"""
+    """终态账写失败：明确 E_JOURNAL_WRITE（退出码 6），文案说清可原 idem 重试，不泄路径。
+    ★ F 的落盘已延后到 _apply_writes：_finalize 只入内存队列，写失败在收尾阶段报。"""
     import watchd
     from watch_proto import exit_code
     w = watchd.Writer.__new__(watchd.Writer)
     w.finalized = {}
     w.journal_chain = ['', 'abc']
+    w.pending_term = []
+    w.journal_cut = None
+    w.journal_pad_nl = False
+    w.term_cut = None
+    w.term_pad_nl = False
 
     class T:
         def append_f(self, rec):
@@ -1012,6 +1034,7 @@ def test_journal_write_error_code():
     code = msg = ''
     try:
         w._finalize(V(), {'seq': 1, 'idem': 'x' * 32}, 'aborted', 'test')
+        w._apply_writes()
     except watchd.WatchError as exc:
         code, msg = exc.code, exc.message
     print('READ JOURNALWRITE code=%s exit=%s leak=%s msg=%s'
@@ -1178,6 +1201,7 @@ def test_terminal_open_error_code():
         p, log = start_daemon(tmp, cfg_path)
         append(ns, 'yj', '报', '底', '皮特', 'open-base')
         p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, cfg['volumes']['yj']['path'])   # 生成终态缓存文件
         tp = _terminal_path(cfg)
         os.chmod(tp, 0)
         rc, out = _boot_expect_fail(cfg_path)
@@ -1320,12 +1344,25 @@ def test_truncate_after_reconcile():
             if os.path.exists(pth):
                 os.remove(pth)
         before = open(vol, 'rb').read()
+        snap0 = _snap_dir(os.path.dirname(vol))
         rc, out = _boot_expect_fail(cfg_path)
         after = open(vol, 'rb').read()
-        print('READ ORDER rc=%d size=%d->%d same=%s whole=%s'
-              % (rc, s1, len(after), after == before, out.strip()[-90:]))
+        snaps = [_snap_dir(os.path.dirname(vol))]
+        rcs = [rc]
+        for _ in range(2):                     # 连跑三次拒启：快照不得累积变化
+            r2, _o = _boot_expect_fail(cfg_path)
+            rcs.append(r2)
+            snaps.append(_snap_dir(os.path.dirname(vol)))
+        same_all = all(s == snap0 for s in snaps)
+        names = sorted({r[0] for r in snap0} | {r[0] for s in snaps for r in s})
+        diff = [n for n in names
+                if [r for r in snap0 if r[0] == n] != [r for r in snaps[-1] if r[0] == n]]
+        print('READ ZEROWRITE rc=%s size=%d->%d same=%s files=%d snap_same=%s diff=%s'
+              % (rcs, s1, len(after), after == before, len(snap0), same_all, diff or '-'))
         check('复合篡改 ⇒ 拒启（不得先截后报）', rc == 2, out.strip()[-160:])
         check('卷一字未变（含已回执条 C-short）', after == before, (s1, len(after)))
+        check('拒启＝零改动：目录清单/大小/mtime/sha 逐项全同', same_all, snaps[-1])
+        check('连跑三次拒启快照不累积', all(r == 2 for r in rcs) and same_all, rcs)
     finally:
         if p is not None and p.poll() is None:
             p.kill()
