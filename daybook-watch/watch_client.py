@@ -265,9 +265,12 @@ def cmd_ping(args):
 
 def cmd_repair(args):
     """离线修复：不连值守端，直接按配置修可判定的截尾（值守端须先停）。
-    Offline repair: no daemon call; fixes only provable truncations (stop the daemon first)."""
+    `--rebuild-term`：备份后清空终态缓存（派生缓存）与其锚点，按主账意图+卷上字节重算。
+    Offline repair: no daemon call; fixes only provable truncations (stop the daemon first).
+    --rebuild-term backs up and clears the derived terminal cache and its anchor, then
+    recomputes every F from the intent journal plus on-volume bytes."""
     import watchd
-    return watchd.repair_config(args.config)
+    return watchd.repair_config(args.config, rebuild_term=args.rebuild_term)
 
 
 def build_parser():
@@ -319,6 +322,8 @@ def build_parser():
 
     p = sub.add_parser('repair')
     p.add_argument('--config', required=True, help='值守端配置文件；离线修复用，须先停值守端')
+    p.add_argument('--rebuild-term', action='store_true',
+                   help='备份后清空终态缓存（派生缓存）与其锚点，按主账意图+卷上字节重算')
     p.set_defaults(func=cmd_repair)
     return ap
 

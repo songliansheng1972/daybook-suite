@@ -124,9 +124,9 @@ class Journal:
 
 
 class TerminalJournal(Journal):
-    """终态账：F 记录独立成账，**不占幂等账的行号空间**。
-    Terminal ledger: F records live in their own append-only file, so the intent journal's
-    line space never shifts (an F can never take the slot an anchor points at).
+    """终态账（**派生缓存**，不是出证物）：F 记录独立成账，不占幂等账的行号空间。
+    Terminal ledger: a derived cache, not evidence. F records live in their own file so the
+    intent journal's line space never shifts; losing them only costs a recompute.
     ★ 每行带 `_prev` 链；每条 F 用 `seq` + `intent_sha` 与意图行绑定，读时双验。"""
 
     def __init__(self, path):
@@ -219,17 +219,17 @@ class Volume:
 def _migrate_legacy_f(cfg, jp, lines, recs, stamp, before_b, before_n):
     """把旧版写进幂等账的 `t='F'` 行迁出，并重排 `_prev` 链、追加修正后的卷首锚点。
     F 只是终态记忆，可从意图 + 卷上字节重算，故「删掉 F 行」是可判定的安全修复。
-    ★ 守卫：终态账非空时拒绝迁移——迁移会让意图行号整体位移，既有 F 的 seq 绑定失效。
+    ★ 守卫：终态缓存非空时拒绝迁移——迁移会让意图行号整体位移，既有 F 的 seq 绑定失效。
     Drop legacy F rows from the intent journal (they stole intent line slots), re-chain what
-    remains, then append corrected header anchors. Refuse when the terminal ledger is already
+    remains, then append corrected header anchors. Refuse when the terminal cache is already
     non-empty: shifting line numbers would break every existing `seq` binding."""
     tp = cfg.get('terminal')
     if tp and os.path.exists(tp) and os.path.getsize(tp) > 0:
         return None, (
-            '幂等账含旧版 F 行，但终态账 %s 非空：迁移会使意图行号整体位移、'
+            '幂等账含旧版 F 行，但终态缓存非空：迁移会使意图行号整体位移、'
             '已有 F 的 seq/intent_sha 绑定失效，故拒绝迁移，账未改动。'
-            '人工步骤：先备份并清空终态账 %s（终态可由意图+卷上字节重算），'
-            '再执行 watch_client.py repair；或从备份恢复幂等账后重启。' % (tp, tp))
+            '终态账只是派生缓存：先执行 watch_client.py repair --rebuild-term'
+            '（备份现有终态账 %s 与其锚点后重建），或从备份恢复幂等账后重启。' % tp)
     if any('_prev' in rec for rec in recs):
         kept, prev = [], ''
         for raw, rec in zip(lines, recs):
@@ -288,10 +288,14 @@ def _migrate_legacy_f(cfg, jp, lines, recs, stamp, before_b, before_n):
             'legacy_f_moved': len(lines) - len(kept), 'backup': bak}, None
 
 
-def repair_config(path):
+def repair_config(path, rebuild_term=False):
     """只做可判定的安全修复；判不出一律不修、只报。返回报告，由客户端打印 JSON。
     Only provably safe repairs; anything undecidable is reported, never touched.
-    ★ 修复前先备份整本坏账与**本段**卷尾；修复后跑一次启动自检并把前后字节/条数打出来。"""
+    ★ 修复前先备份整本坏账与**本段**卷尾；修复后跑一次启动自检并把前后字节/条数打出来。
+    ★ `rebuild_term`：终态缓存是派生缓存（不是出证物）。备份现有终态账与锚后清空，
+      启动自检会按主账意图 + 卷上字节逐条重算 F，并报出重建条数。
+      rebuild_term: the terminal ledger is a derived cache; back it up, clear it, then let the
+      startup self-check recompute every F from intent journal + on-volume bytes."""
     cfg = load_config(path)
     stamp = time.strftime('%Y%m%d_%H%M%S')
     report = {'journal': None, 'volumes': {}, 'unrepairable': [], 'boot': None}
@@ -309,6 +313,24 @@ def repair_config(path):
                                      '账本根已被占用：%s——请先停值守端再修' % spec['path'])
             else:
                 rt.close()
+        # 0) 重建终态缓存：备份后清空终态账与锚，交由启动自检重算（勿在只读的 repair 里猜）
+        if rebuild_term:
+            backups = {}
+            for key in ('terminal', 'terminal_anchor'):
+                fp = cfg.get(key)
+                if not fp or not os.path.exists(fp):
+                    continue
+                bak = '%s.bak.%s' % (fp, stamp)
+                shutil.copyfile(fp, bak)
+                _fsync_dir(os.path.dirname(fp) or '.')
+                fd = os.open(fp, os.O_RDWR)
+                try:
+                    os.ftruncate(fd, 0)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                backups[key] = {'path': fp, 'backup': bak}
+            report['terminal_rebuild'] = {'cleared': backups, 'rows': 0}
         # 1) 幂等账：只截「无换行且解析不了」的尾残片
         jp = cfg['journal']
         if os.path.exists(jp):
@@ -424,6 +446,10 @@ def repair_config(path):
     finally:
         with contextlib.suppress(Exception):
             w._shutdown()
+    if report.get('terminal_rebuild') is not None:
+        report['terminal_rebuild']['rows'] = int(getattr(w.terminal, 'count', 0) or 0)
+        sys.stderr.write('⚠ 终态缓存已重建：%d 条 F（按主账意图+卷上字节重算）\n'
+                         % report['terminal_rebuild']['rows'])
     for item in report['unrepairable']:
         sys.stderr.write('✗ %s\n' % item)
     if report['journal'] and report['journal'].get('backup'):
@@ -689,10 +715,11 @@ class Writer(threading.Thread):
 
     # ---- 终态账 ----
     def _load_terminal(self, by_seq):
-        """读终态账：`_prev` 链逐行校验；每条 F 必须 `seq`+`intent_sha` 与意图行双验。
-        末行无换行残片可截（丢一条 F 只会让恢复重算）；其余失败 ⇒ 拒启。
-        Terminal ledger: verify the `_prev` chain and bind every F to its intent by
-        `seq` + `intent_sha`. A trailing fragment may be dropped; anything else refuses."""
+        """读终态**缓存**：`_prev` 链逐行校验；每条 F 必须 `seq`+`intent_sha` 与意图行双验。
+        末行无换行残片可截；有 F 无锚则拒启（需 repair --rebuild-term）；
+        恢复的截断决定从不依赖本缓存。
+        The terminal ledger is a derived cache: a trailing fragment is dropped, F rows
+        without an anchor are refused, and truncation decisions never depend on it."""
         self.finalized = {}
         self.terminal_chain = ['']
         path = self.cfg['terminal']
@@ -762,18 +789,23 @@ class Writer(threading.Thread):
         return int(rec['count']), rec.get('head') or ''
 
     def _verify_terminal_anchor(self):
-        """终态账的外部锚点：条数 + 链头。缺锚/被截短不得默认放行。
-        整份缺失（0 条且锚点 >0）按全损重建；真正的截断由「已回执覆盖」检查兜底。"""
+        """终态账是**派生缓存**（不是出证物）：锚点只防「整份丢失」与「整段截短」。
+        有 F 却无锚 ⇒ 无法判断这些 F 是否被截短（末行被删与从未写过锚不可区分），拒启；
+        恢复路径：watch_client.py repair --rebuild-term（备份后按主账意图+卷上字节重算）。
+        任何截断决定都不依赖终态账，另有「已回执覆盖」检查兜底。
+        The terminal ledger is a derived cache; its anchor only guards wholesale loss and
+        whole-segment truncation. F rows without an anchor are indistinguishable from a
+        truncated last line, so refuse; recover via `repair --rebuild-term`."""
         m = self.terminal.count
         a = self._read_terminal_anchor()
         if a is None:
             if m > 0:
                 raise WatchError(
                     'E_JOURNAL_CORRUPT',
-                    '终态账 %s 有 %d 条记录但缺少外部锚点 %s——无法证明未被截短，拒启交人。'
-                    '人工步骤：确认未被篡改后，备份并删除终态账再重启'
-                    '（终态将从意图+卷上字节重算）'
-                    % (self.cfg['terminal'], m, self.cfg['terminal_anchor']))
+                    '终态缓存有 %d 条记录却没有锚点：无法区分「末行被删」与「锚从未写成」，'
+                    '故拒启（零字节改动）。终态账只是派生缓存，不影响已回执数据；'
+                    '可执行 watch_client.py repair --rebuild-term 备份后按主账意图+卷上字节重算'
+                    % m)
             return
         n, head = a
         if m == 0 and n > 0:
@@ -783,12 +815,13 @@ class Writer(threading.Thread):
         if m < n:
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账被截短：锚点记 %d 条，实际 %d 条——疑似丢末行/外部改动，拒启交人；'
-                '未擅自截断任何卷字节' % (n, m))
+                '终态缓存被整段截短：锚点记 %d 条，实际 %d 条。终态账只是派生缓存，'
+                '不影响已回执数据；可执行 watch_client.py repair --rebuild-term 备份后重建' % (n, m))
         if self.terminal_chain[n] != head:
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账锚点不符：第 %d 条链头应为 %s，实为 %s——疑似外部改动，拒启交人'
+                '终态缓存锚点不符：第 %d 条链头应为 %s，实为 %s。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建'
                 % (n, head[:12] or '<genesis>', self.terminal_chain[n][:12]))
 
     def _take_terminal(self, path, idx, raw, prev):
@@ -797,19 +830,17 @@ class Writer(threading.Thread):
         except (ValueError, TypeError) as exc:
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账 %s 第 %d 行：JSON 解析失败（%s）——疑似外部改动，需人工核对后再修'
-                % (path, idx, exc)) from None
+                '终态缓存第 %d 行损坏（JSON 解析失败：%s）。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建' % (idx, exc)) from None
         if not isinstance(rec, dict) or rec.get('t') != 'F':
             raise WatchError('E_JOURNAL_CORRUPT',
-                             '终态账 %s 第 %d 行：不是 F 记录——疑似外部改动，需人工核对后再修'
-                             % (path, idx))
+                             '终态缓存第 %d 行不是 F 记录。终态账只是派生缓存，'
+                             '可执行 watch_client.py repair --rebuild-term 备份后重建' % idx)
         if (rec.get('_prev') or '') != prev:
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账 %s 第 %d 行：链头不符（期望 %s，实得 %s）——疑似外部改动，'
-                '需人工核对后再修'
-                % (path, idx, prev[:12] or '<genesis>',
-                   str(rec.get('_prev'))[:12]))
+                '终态缓存第 %d 行链头不符。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建' % idx)
         return rec
 
     def _bind_terminal(self, rec, by_seq, path, idx):
@@ -817,22 +848,20 @@ class Writer(threading.Thread):
         if seq < 1 or seq >= len(self.journal_chain):
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账 %s 第 %d 行：seq=%d 超出幂等账行数 %d——疑似账被截短或终态账被伪造，'
-                '需人工核对后再修（watch_client.py repair 只报不修）'
-                % (path, idx, seq, len(self.journal_chain) - 1))
+                '终态缓存第 %d 行 seq=%d 超出主账行数 %d。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建'
+                % (idx, seq, len(self.journal_chain) - 1))
         if self.journal_chain[seq] != (rec.get('intent_sha') or ''):
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账 %s 第 %d 行：intent_sha 与幂等账第 %d 行不符——疑似外部改动，'
-                '需人工核对后再修（watch_client.py repair 只报不修）'
-                % (path, idx, seq))
+                '终态缓存第 %d 行的 intent_sha 与主账第 %d 行不符。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建' % (idx, seq))
         irec = by_seq.get(seq)
         if not irec or irec.get('idem') != rec.get('idem'):
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '终态账 %s 第 %d 行：idem 与幂等账第 %d 行不符——疑似外部改动，'
-                '需人工核对后再修（watch_client.py repair 只报不修）'
-                % (path, idx, seq))
+                '终态缓存第 %d 行的 idem 与主账第 %d 行不符。终态账只是派生缓存，'
+                '可执行 watch_client.py repair --rebuild-term 备份后重建' % (idx, seq))
         self.finalized[seq] = rec.get('state') or 'aborted'
 
     def _ensure_file(self, vs):
@@ -944,11 +973,10 @@ class Writer(threading.Thread):
                               'at': _now_iso(), 'why': str(why)[:200]})
 
     def _finalize(self, vs, rec, state, why):
-        """给一条被处理的意图写终态（**独立终态账**，append-only + fsync）。
-        F 记录不再写进幂等账，故永不占据意图的行号空间；`seq` + `intent_sha` 双验绑定到
-        具体那一行意图，伪造/错位会在载入时被识破。
-        Terminal states go to their own ledger so F records can never take an intent's line
-        slot; `seq` + `intent_sha` bind each record to one exact intent line."""
+        """给一条被处理的意图写终态（**独立终态缓存**，append-only + fsync）。
+        终态账只是派生缓存，用于下次启动跳过重算；丢失时由主账意图 + 卷上字节重算。
+        F 记录不写进幂等账，故永不占据意图的行号空间；`seq` + `intent_sha` 绑定到具体行。
+        Terminal states are a derived cache (skip recompute next boot), never evidence."""
         seq = int(rec.get('seq') or 0)
         cur = self.finalized.get(seq)
         if cur == state:

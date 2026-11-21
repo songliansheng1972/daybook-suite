@@ -1153,6 +1153,7 @@ def test_terminal_anchor_green():
             if mode == 'drop-committed':
                 term = _lines(_terminal_path(cfg))
                 _write_lines(_terminal_path(cfg), term[:-1])
+                os.remove(_terminal_anchor_path(cfg))   # 缓存按整份可丢处理
             elif mode == 'no-newline':
                 with open(_terminal_path(cfg), 'ab') as f:
                     f.write(b'{"t":"F","seq":')       # 半条，无换行
@@ -1190,6 +1191,103 @@ def test_terminal_open_error_code():
             os.chmod(_terminal_path(cfg), 0o600)
         except OSError:
             pass
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_terminal_cache_loss_no_truncation():
+    """硬断言：终态缓存与锚点一起删到任意前缀（含全删/末行 aborted/末行 committed），
+    恢复不得截任何字节；已回执条数、卷长、卷 sha 不变，同 idem 重投仍 dup。"""
+    def build():
+        tmp, cfg, cfg_path, ns = make_env()
+        vol = cfg['volumes']['yj']['path']
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', 'A', '皮特', 'body-A', idem='a' * 32)
+        r2 = append(ns, 'yj', '报', 'B', '皮特', 'body-B', idem='b' * 32)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        _boot_stats(tmp, cfg_path, vol)                 # F(committed)×2 + 锚
+        _append_fake_intent(cfg, {
+            't': 'I', 'vol': 'yj', 'idem': 'z' * 32, 'no': 903, 'line': 1,
+            'line_sha256': '0' * 64, 'pre_size': os.path.getsize(vol),
+            'entry_sha256': '0' * 64, 'len': 100, 'digest_after': '0' * 64,
+            'digest_prev': '0' * 64, 'body_bytes': 5, 'body_sha256': sha256_hex('z'),
+            'at': '2026-01-01T00:00:00'})
+        _boot_stats(tmp, cfg_path, vol)                 # F(aborted) + 锚
+        return tmp, cfg, cfg_path, ns, r1, r2
+
+    out = []
+    for k in (0, 1, 2, 3):
+        tmp, cfg, cfg_path, ns, r1, r2 = build()
+        try:
+            vol = cfg['volumes']['yj']['path']
+            s0, n0 = _vol_stats(vol)
+            sha0 = sha256_hex(open(vol, 'rb').read())
+            if k == 0:
+                os.remove(_terminal_path(cfg))           # 缓存与锚点一致地全删
+                os.remove(_terminal_anchor_path(cfg))
+            else:
+                tl = _lines(_terminal_path(cfg))
+                _write_lines(_terminal_path(cfg), tl[:k])
+                _write_terminal_anchor(cfg, k, sha256_hex(tl[k - 1]))
+            s1, n1, b = _boot_stats(tmp, cfg_path, vol)
+            sha1 = sha256_hex(open(vol, 'rb').read())
+            p, log = start_daemon(tmp, cfg_path)
+            d1 = append(ns, 'yj', '报', 'A', '皮特', 'body-A', idem=r1['idem'])
+            d2 = append(ns, 'yj', '报', 'B', '皮特', 'body-B', idem=r2['idem'])
+            p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+            out.append((k, b, s0 == s1, n0 == n1, sha0 == sha1,
+                        d1.get('dup'), d2.get('dup')))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print('READ CACHELOSS %s'
+          % ' '.join('k%d=%s/%s/%s/%s/%s,%s' % (r[0], r[1], r[2], r[3], r[4], r[5], r[6])
+                     for r in out))
+    check('删缓存到任意前缀后都 boot=OK', all(r[1] == 'OK' for r in out), out)
+    check('卷长/条数/卷 sha 一字不变',
+          all(r[2] and r[3] and r[4] for r in out), out)
+    check('重投同 idem 仍 dup=true', all(r[5] is True and r[6] is True for r in out), out)
+
+
+def test_anchor_middle_edit_ignored():
+    """锚点只取最后一条：中段被改/变垃圾不影响判定。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'mid-base')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, vol)                 # 生成 F+锚
+        good = _lines(_terminal_anchor_path(cfg))[-1]
+        wrong = json.dumps({'t': 'TA', 'count': 99, 'head': 'f' * 64},
+                           sort_keys=True).encode('utf-8')
+        _write_lines(_terminal_anchor_path(cfg), [b'{not-json', wrong, good])
+        s, n, b = _boot_stats(tmp, cfg_path, vol)
+        print('READ ANCHOR-MID boot=%s size=%d entries=%d' % (b, s, n))
+        check('锚点中段被改不影响判定', b == 'OK' and n == 1, (b, n))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_anchor_count_gt_ledger_refuses():
+    """锚点条数 > 实际条数（整段截短）⇒ 拒启。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'cnt-base')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, vol)
+        term = _lines(_terminal_path(cfg))
+        _write_terminal_anchor(cfg, len(term) + 1, sha256_hex(term[-1]))
+        rc, out = _boot_expect_fail(cfg_path)
+        print('READ ANCHOR-COUNT rc=%d refused=%s' % (rc, '整段截短' in out))
+        check('锚点条数 > 实际 ⇒ 拒启', rc == 2 and '整段截短' in out, out.strip()[-160:])
+    finally:
         if p is not None and p.poll() is None:
             p.kill()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1257,6 +1355,49 @@ def test_terminal_committed_conflict_no_truncation():
         check('committed 与卷字节冲突 ⇒ 拒启', rc == 2 and 'E_LEDGER_INTEGRITY' in out,
               out.strip()[-200:])
         check('冲突拒启不截卷（零字节改动）', after == before, (half, len(after)))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair_rebuild_term():
+    """黄：F 已 fsync、锚从未写成 ⇒ 无锚不放行；repair --rebuild-term 备份后重算可恢复。
+    读数：无锚 boot 拒启 → 重建后 boot=OK、条目/卷长/sha 不变、同 idem 重投 dup=true。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        a = append(ns, 'yj', '报', 'A', '皮特', 'body-A', idem='a' * 32)
+        append(ns, 'yj', '报', 'B', '皮特', 'body-B', idem='b' * 32)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, vol)                 # F×2 + 锚
+        os.remove(_terminal_anchor_path(cfg))           # 模拟首次锚写失败：有 F、无锚
+        s0, n0 = _vol_stats(vol)
+        sha0 = sha256_hex(open(vol, 'rb').read())
+        rc1, out1 = _boot_expect_fail(cfg_path)
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, 'watch_client.py'), 'repair',
+             '--config', cfg_path, '--rebuild-term'],
+            capture_output=True, text=True, timeout=60)
+        rep = json.loads(r.stdout.strip().splitlines()[-1])
+        s1, n1 = _vol_stats(vol)
+        sha1 = sha256_hex(open(vol, 'rb').read())
+        p, log = start_daemon(tmp, cfg_path)
+        d = append(ns, 'yj', '报', 'A', '皮特', 'body-A', idem=a['idem'])
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        rows = (rep.get('terminal_rebuild') or {}).get('rows')
+        print('READ REBUILD boot0=%s rows=%s boot1=%s size=%s/%s sha_same=%s dup=%s'
+              % ('refused' if rc1 == 2 else rc1, rows, rep.get('boot'),
+                 s0, s1, sha0 == sha1, d.get('dup')))
+        check('无锚 + 非空 ⇒ 拒启并点名 --rebuild-term',
+              rc1 == 2 and '--rebuild-term' in out1, out1.strip()[-200:])
+        check('repair --rebuild-term 重建缓存并自检通过',
+              r.returncode == 0 and rep.get('boot') == 'ok' and rows == 2, rep)
+        check('重建后条目数/卷长/卷 sha 不变',
+              (s0, n0) == (s1, n1) and sha0 == sha1, (s0, s1, n0, n1, sha0 == sha1))
+        check('重建后同 idem 仍 dup=true', d.get('dup') is True, d.get('dup'))
     finally:
         if p is not None and p.poll() is None:
             p.kill()
@@ -1466,8 +1607,12 @@ def main():
     test_terminal_last_line_lost_refused()
     test_terminal_anchor_green()
     test_terminal_open_error_code()
+    test_terminal_cache_loss_no_truncation()
+    test_anchor_middle_edit_ignored()
+    test_anchor_count_gt_ledger_refuses()
     test_truncate_after_reconcile()
     test_terminal_committed_conflict_no_truncation()
+    test_repair_rebuild_term()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
