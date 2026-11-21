@@ -572,12 +572,17 @@ def _append_fake_intent(cfg, rec):
 
 
 def _boot_stats(tmp, cfg_path, vol):
-    p, log = start_daemon(tmp, cfg_path)
+    """重启一次，返回（卷长, 条数, boot 结果）。boot 失败不抛出，留给调用方判定。"""
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+    except RuntimeError as exc:
+        stats = _vol_stats(vol)
+        return stats[0], stats[1], 'FAIL:%s' % str(exc).strip().splitlines()[-1][:80]
     stats = _vol_stats(vol)
     p.send_signal(signal.SIGTERM)
     p.wait(10)
     log.close()
-    return stats
+    return stats[0], stats[1], 'OK'
 
 
 def test_recovery_finalize_chain():
@@ -598,23 +603,25 @@ def test_recovery_finalize_chain():
             'body_bytes': 10, 'body_sha256': sha256_hex('x'), 'at': '2026-01-01T00:00:00'})
         with open(vol, 'ab') as f:
             f.write(b'PARTIAL-HALF-ENTRY')
-        s1, n1 = _boot_stats(tmp, cfg_path, vol)          # 重启①
+        s1, n1, b1 = _boot_stats(tmp, cfg_path, vol)      # 重启①
         p, log = start_daemon(tmp, cfg_path)
         append(ns, 'yj', '报', 'C', '皮特', 'body-C')
         s2, n2 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
-        s3, n3 = _boot_stats(tmp, cfg_path, vol)          # 重启②
+        s3, n3, b3 = _boot_stats(tmp, cfg_path, vol)      # 重启②
         p, log = start_daemon(tmp, cfg_path)
         append(ns, 'yj', '报', 'D', '皮特', 'body-D')
         s4, n4 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
-        s5, n5 = _boot_stats(tmp, cfg_path, vol)          # 重启③
-        print('READ FINALIZE halfkill s=%d,%d,%d,%d,%d,%d entries=%d,%d'
-              % (s0, s1, s2, s3, s4, s5, n1, n5))
+        s5, n5, b5 = _boot_stats(tmp, cfg_path, vol)      # 重启③
+        print('READ FINALIZE halfkill s=%d,%d,%d,%d,%d,%d entries=%d,%d,%d boot=%s,%s,%s'
+              % (s0, s1, s2, s3, s4, s5, n1, n3, n5, b1, b3, b5))
         check('半条杀：重启①截回 pre', s1 == s0)
         check('半条杀：再写后重启②不删已回执条', s3 == s2 and s3 > s0)
         check('半条杀：第二轮再写/重启③仍稳定', s5 == s4 and s5 > s3)
-        check('三轮条目数只增不减', n5 >= n1)
+        check('半条杀：三次重启都 boot=OK', (b1, b3, b5) == ('OK', 'OK', 'OK'),
+              (b1, b3, b5))
+        check('三轮条目数只增不减', n5 >= n3 >= n1)
     finally:
         if p is not None and p.poll() is None:
             p.kill()
@@ -627,22 +634,24 @@ def test_recovery_finalize_chain():
     try:
         p, log = start_daemon(tmp, cfg_path)
         append(ns, 'yj', '报', 'B0', '皮特', 'body-B0')
-        s0, _ = _vol_stats(vol)
+        s0, n0 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
         _append_fake_intent(cfg, {
             't': 'I', 'vol': 'yj', 'idem': 'y' * 32, 'no': 901, 'line': 1,
             'line_sha256': '0' * 64, 'pre_size': s0, 'entry_sha256': '0' * 64,
             'len': 58, 'digest_after': '0' * 64, 'digest_prev': '0' * 64,
             'body_bytes': 1, 'body_sha256': sha256_hex('y'), 'at': '2026-01-01T00:00:00'})
-        s1, _ = _boot_stats(tmp, cfg_path, vol)
+        s1, n1, b1 = _boot_stats(tmp, cfg_path, vol)
         p, log = start_daemon(tmp, cfg_path)
         append(ns, 'yj', '报', 'B1', '皮特', 'body-B1')
-        s2, _ = _vol_stats(vol)
+        s2, n2 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
-        s3, _ = _boot_stats(tmp, cfg_path, vol)
-        print('READ FINALIZE journal-first s=%d,%d,%d,%d' % (s0, s1, s2, s3))
+        s3, n3, b3 = _boot_stats(tmp, cfg_path, vol)
+        print('READ FINALIZE journal-first s=%d,%d,%d,%d entries=%d,%d,%d boot=%s,%s'
+              % (s0, s1, s2, s3, n1, n2, n3, b1, b3))
         check('账先于卷：重启不写不截', s1 == s0)
         check('账先于卷：再写后重启保留新条', s3 == s2 and s2 > s0)
+        check('账先于卷：两次重启都 boot=OK', (b1, b3) == ('OK', 'OK'), (b1, b3))
     finally:
         if p is not None and p.poll() is None:
             p.kill()
@@ -655,21 +664,22 @@ def test_recovery_finalize_chain():
     try:
         p, log = start_daemon(tmp, cfg_path)
         r = append(ns, 'yj', '报', 'C0', '皮特', 'body-C0', idem='z' * 32)
-        s0, _ = _vol_stats(vol)
+        s0, n0 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
-        s1, _ = _boot_stats(tmp, cfg_path, vol)           # 重启：应为该意图补 F(committed)
+        s1, n1, b1 = _boot_stats(tmp, cfg_path, vol)      # 重启：应为该意图补 F(committed)
         p, log = start_daemon(tmp, cfg_path)
         d = append(ns, 'yj', '报', 'C0', '皮特', 'body-C0', idem='z' * 32)
-        s2, _ = _vol_stats(vol)
+        s2, n2 = _vol_stats(vol)
         append(ns, 'yj', '报', 'C1', '皮特', 'body-C1')
-        s3, _ = _vol_stats(vol)
+        s3, n3 = _vol_stats(vol)
         p.send_signal(signal.SIGTERM); p.wait(10); log.close()
-        s4, _ = _boot_stats(tmp, cfg_path, vol)
-        print('READ FINALIZE committed-noF s=%d,%d,%d,%d,%d dup=%s'
-              % (s0, s1, s2, s3, s4, d.get('dup')))
+        s4, n4, b4 = _boot_stats(tmp, cfg_path, vol)
+        print('READ FINALIZE committed-noF s=%d,%d,%d,%d,%d entries=%d,%d,%d boot=%s,%s dup=%s'
+              % (s0, s1, s2, s3, s4, n1, n3, n4, b1, b4, d.get('dup')))
         check('回执后账未落：重启不改卷', s1 == s0)
         check('重启后同 idem 仍 dup 且零写', d.get('dup') is True and s2 == s1)
         check('再写后重启仍稳定', s4 == s3 and s3 > s2)
+        check('回执后账未落：两次重启都 boot=OK', (b1, b4) == ('OK', 'OK'), (b1, b4))
     finally:
         if p is not None and p.poll() is None:
             p.kill()
