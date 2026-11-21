@@ -1059,10 +1059,16 @@ def test_repair_legacyf_guard_and_idempotent():
         cmd = [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'),
                'repair', '--config', cfg_path]
         r = subprocess.run(cmd, capture_output=True, text=True)
-        unchanged = open(cfg['journal'], 'rb').read() == before
+        after = open(cfg['journal'], 'rb').read()
+        unchanged = after == before
         blob = r.stdout + r.stderr
-        print('READ LEGACYF-GUARD rc=%d refused=%s unchanged=%s'
-              % (r.returncode, '拒绝迁移' in blob, unchanged))
+        try:
+            boot = json.loads(r.stdout.strip().splitlines()[-1]).get('boot')
+        except (ValueError, IndexError):
+            boot = '?'
+        print('READ LEGACYF-GUARD rc=%d refused=%s unchanged=%s sha=%s->%s boot=%s'
+              % (r.returncode, '拒绝迁移' in blob, unchanged,
+                 sha256_hex(before)[:12], sha256_hex(after)[:12], boot))
         check('终态账非空 ⇒ 拒绝迁移', r.returncode == 6 and '拒绝迁移' in blob,
               blob.strip()[-180:])
         check('拒绝时账一字未动', unchanged)
