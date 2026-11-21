@@ -1472,7 +1472,7 @@ _PURE_METHOD_NAMES = frozenset().union(
 # it cannot target a write-capable function. The line is part of the key, so a second call
 # with the same name in the same function is not waved through by the first.
 _CLOSURE_EXEMPT = {
-    ('agent_lock.py', 'release', 'release', 162): 'ent["lr"].release()：凭证释放，不是账本写',
+    ('agent_lock.py', 'release', 'release', 164): 'ent["lr"].release()：凭证释放，不是账本写',
     ('daybook_append.py', 'append_one', 'lock', 400): 'rt.lock()：取锁不是写',
     ('daybook_record.py', '_open_ledger', 'read', 58): 'rt.read()：Root 根内读取',
     ('mcp_transport.py', 'write_message', 'write', 155): 'outfile 是协议输出流（stdout/管道）',

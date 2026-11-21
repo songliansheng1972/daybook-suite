@@ -99,8 +99,10 @@ class AgentLock:
         - 本线程已持该根锁（任何实例、任何 label）⇒ 立即 RuntimeError，不等待
           This thread already holds that root lock (any instance, any label) ⇒ immediate
           RuntimeError, never waits
-        - blocking=True：阻塞直到拿到锁
-          blocking=True: block until the lock is acquired
+        - blocking=True：有界等待（默认 `lock_timeout()`，5 s，`DAYBOOK_LOCK_TIMEOUT` 可覆盖），
+          超时返回 None；绝不无限挂死
+          blocking=True: bounded wait (default `lock_timeout()`, 5 s, DAYBOOK_LOCK_TIMEOUT
+          overrides); returns None on timeout — never waits forever
         - blocking=False：拿不到立刻返回 None
           blocking=False: return None immediately if unavailable
         锁＝账本根目录 flock（进程退出自动释放），不落任何锁文件。
@@ -109,7 +111,7 @@ class AgentLock:
         ★ 步骤 2：锁与记账都挂同一个 Root 句柄（dev_ino 在打开时固定），不再以路径为身份。
         ★ Step 2: the lock and the bookkeeping share one Root handle (dev_ino fixed at open);
           a path is no longer an identity."""
-        from safeio import Root, exclusive_held
+        from safeio import Root, exclusive_held, lock_timeout
         if self._borrowed:
             rt, own = self.root, False
         else:
@@ -120,7 +122,7 @@ class AgentLock:
             raise RuntimeError('agent_lock: 同线程重复获取账本根锁（%s）·拒绝等待'
                                '（同线程等自己必自死锁；互斥范围是整个账本根）' % rt)
         try:
-            lr = rt.lock(timeout=None if blocking else 0)
+            lr = rt.lock(lock_timeout() if blocking else 0)
         except TimeoutError:
             if own:
                 rt.close()

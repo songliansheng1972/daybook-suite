@@ -129,11 +129,19 @@ class TaskVolume:
         State transition. Raises on violation."""
         if new_state not in ALL_STATES:
             raise ValueError('非法状态：%s' % new_state)
-        from safeio import exclusive_held, root_scope
+        from safeio import exclusive_held, root_scope, lock_timeout
         with root_scope(self.root, 'task_volume.transition') as rt:
             if exclusive_held(rt):
                 return self._transition_locked(tid, new_state, agent_id, note)
-            with rt.lock():
+            # 有界等锁：生产路径不得无限等待；超时即 E_ALREADY_RUNNING(2)。
+            # Bounded wait: production paths never wait forever; a timeout is E_ALREADY_RUNNING.
+            try:
+                lr_ctx = rt.lock(lock_timeout())
+            except TimeoutError:
+                raise errors.AlreadyRunning(
+                    'E_ALREADY_RUNNING: 任务卷账本根（%s）被占用，等锁超时；'
+                    '值守端在跑时改走客户端或稍后重试' % rt.label) from None
+            with lr_ctx:
                 return self._transition_locked(tid, new_state, agent_id, note)
 
     def _transition_locked(self, tid, new_state, agent_id, note=''):
