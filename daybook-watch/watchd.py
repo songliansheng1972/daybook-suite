@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import socketserver
@@ -190,6 +191,142 @@ class Volume:
         self.fd = None                  # 卷文件持久 fd：写后自检/读尾/复核一律走它
 
 
+# ── 离线修复（watch_client.py repair）────────────────────────────────
+def repair_config(path):
+    """只做可判定的安全修复；判不出一律不修、只报。返回报告，由客户端打印 JSON。
+    Only provably safe repairs; anything undecidable is reported, never touched.
+    ★ 修复前先备份整本坏账与**本段**卷尾；修复后跑一次启动自检并把前后字节/条数打出来。"""
+    cfg = load_config(path)
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    report = {'journal': None, 'volumes': {}, 'unrepairable': [], 'boot': None}
+    roots = {}
+    try:
+        for name, spec in cfg['volumes'].items():
+            os.makedirs(os.path.dirname(spec['path']), exist_ok=True)
+            rt = safeio.Root._from_dir_path(os.path.dirname(spec['path']), 'repair')
+            if rt.dev_ino not in roots:
+                try:
+                    roots[rt.dev_ino] = (rt, rt.lock(timeout=0))
+                except TimeoutError:
+                    rt.close()
+                    raise WatchError('E_ALREADY_RUNNING',
+                                     '账本根已被占用：%s——请先停值守端再修' % spec['path'])
+            else:
+                rt.close()
+        # 1) 幂等账：只截「无换行且解析不了」的尾残片
+        jp = cfg['journal']
+        if os.path.exists(jp):
+            with open(jp, 'rb') as f:
+                data = f.read()
+            before_b, before_n = len(data), data.count(b'\n')
+            cut = 0
+            if data and not data.endswith(b'\n'):
+                tail = data.rsplit(b'\n', 1)[1]
+                try:
+                    json.loads(tail)
+                except (ValueError, TypeError):
+                    cut = len(data) - len(tail)
+            if cut:
+                bak = '%s.bak.%s' % (jp, stamp)
+                shutil.copyfile(jp, bak)
+                fd = os.open(jp, os.O_RDWR)
+                try:
+                    os.ftruncate(fd, cut)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                data = data[:cut]
+                report['journal'] = {'before_bytes': before_b, 'after_bytes': cut,
+                                     'before_lines': before_n,
+                                     'after_lines': data.count(b'\n'), 'backup': bak}
+            # 严格校验（不修中段坏行/链断）：坏了只报，交人核对
+            lines = data.split(b'\n')
+            if lines and lines[-1] == b'':
+                lines.pop()
+            prev, chained, bad = '', False, None
+            for i, raw in enumerate(lines, 1):
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, TypeError):
+                    bad = (i, 'JSON 解析失败')
+                    break
+                if not isinstance(rec, dict):
+                    bad = (i, '不是 JSON 对象')
+                    break
+                if '_prev' in rec:
+                    if rec['_prev'] != prev:
+                        bad = (i, '链头不符')
+                        break
+                    chained = True
+                elif chained:
+                    bad = (i, '旧格式混入链式记录之后')
+                    break
+                prev = sha256_hex(raw)
+            if bad:
+                report['unrepairable'].append(
+                    '账本 %s 第 %d 行：%s——疑似外部改动，需人工核对后再修' % (jp, bad[0], bad[1]))
+            elif report['journal'] is None:
+                report['journal'] = {'before_bytes': before_b, 'after_bytes': len(data),
+                                     'before_lines': before_n,
+                                     'after_lines': data.count(b'\n'), 'backup': None}
+        # 2) 卷尾：只截「没有终止行」的残片，且必须至少有一条完整条目
+        for name, spec in cfg['volumes'].items():
+            vp = spec['path']
+            if not os.path.exists(vp):
+                continue
+            with open(vp, 'rb') as f:
+                data = f.read()
+            term = b'---\n' if spec['numbered'] else b'\n\n'
+            if not data or data.endswith(term):
+                continue
+            idx = data.rfind(term)
+            if idx < 0:                       # 连一条完整条目都没有：判不出，不修
+                report['unrepairable'].append(
+                    '卷 %s 尾残片 %d B 且找不到完整条界——判不出，不修' % (name, len(data)))
+                continue
+            boundary = idx + len(term)
+            bak = '%s.tail.%s' % (vp, stamp)
+            with open(bak, 'wb') as f:
+                f.write(data[boundary:])
+            fd = os.open(vp, os.O_RDWR)
+            try:
+                os.ftruncate(fd, boundary)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            report['volumes'][name] = {'before_bytes': len(data), 'after_bytes': boundary,
+                                       'cut_bytes': len(data) - boundary, 'backup': bak}
+    finally:
+        for rt, lr in roots.values():
+            with contextlib.suppress(Exception):
+                lr.release()
+            with contextlib.suppress(Exception):
+                rt.close()
+    # 3) 修完跑一次启动自检（只读判定为主；不落条目）
+    w = Writer(cfg)
+    try:
+        w._startup()
+        report['boot'] = 'ok'
+    except WatchError as exc:
+        report['boot'] = exc.code
+        report['unrepairable'].append('%s: %s' % (exc.code, exc))
+    finally:
+        with contextlib.suppress(Exception):
+            w._shutdown()
+    for item in report['unrepairable']:
+        sys.stderr.write('✗ %s\n' % item)
+    if report['journal'] and report['journal'].get('backup'):
+        sys.stderr.write('⚠ 账本已修：%d B/%d 行 → %d B/%d 行（备份 %s）\n'
+                         % (report['journal']['before_bytes'], report['journal']['before_lines'],
+                            report['journal']['after_bytes'], report['journal']['after_lines'],
+                            report['journal']['backup']))
+    for name, row in report['volumes'].items():
+        sys.stderr.write('⚠ 卷 %s 已修：%d B → %d B（截去 %d B，备份 %s）\n'
+                         % (name, row['before_bytes'], row['after_bytes'],
+                            row['cut_bytes'], row['backup']))
+    return report
+
+
 # ── writer ────────────────────────────────────────────────────────────
 class Writer(threading.Thread):
     def __init__(self, cfg):
@@ -304,28 +441,32 @@ class Writer(threading.Thread):
         Parse one line and verify the chain; returns (record, line hash, chained)."""
         if not raw.strip():
             raise WatchError('E_JOURNAL_CORRUPT',
-                             '账本 %s 第 %d 行：空行' % (path, idx))
+                             '账本 %s 第 %d 行：空行——疑似外部改动，需人工核对后再修'
+                             '（watch_client.py repair 只报不修）' % (path, idx))
         try:
             rec = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise WatchError(
                 'E_JOURNAL_CORRUPT',
-                '账本 %s 第 %d 行：JSON 解析失败（%s）' % (path, idx, exc.msg)) from None
+                '账本 %s 第 %d 行：JSON 解析失败（%s）——疑似外部改动，需人工核对后再修'
+                '（watch_client.py repair 只报不修）' % (path, idx, exc.msg)) from None
         if not isinstance(rec, dict):
             raise WatchError('E_JOURNAL_CORRUPT',
-                             '账本 %s 第 %d 行：不是 JSON 对象' % (path, idx))
+                             '账本 %s 第 %d 行：不是 JSON 对象——疑似外部改动，'
+                             '需人工核对后再修' % (path, idx))
         if '_prev' in rec:
             if rec['_prev'] != prev_hash:
                 raise WatchError(
                     'E_JOURNAL_CORRUPT',
-                    '账本 %s 第 %d 行：链头不符（期望 %s，实得 %s）'
+                    '账本 %s 第 %d 行：链头不符（期望 %s，实得 %s）——疑似外部改动，'
+                    '需人工核对后再修'
                     % (path, idx, prev_hash[:12] or '<genesis>',
                        str(rec['_prev'])[:12]))
             chained = True
         elif chained:
             raise WatchError('E_JOURNAL_CORRUPT',
-                             '账本 %s 第 %d 行：旧格式记录出现在链式记录之后'
-                             % (path, idx))
+                             '账本 %s 第 %d 行：旧格式记录出现在链式记录之后——疑似外部改动，'
+                             '需人工核对后再修' % (path, idx))
         return rec, sha256_hex(raw), chained
 
     @staticmethod
@@ -391,7 +532,8 @@ class Writer(threading.Thread):
         if size != end:
             os.ftruncate(self.journal.fd, end)
             os.fsync(self.journal.fd)
-        sys.stderr.write('⚠ 幂等账尾行不完整：%s 第 %d 行（%s），已截回 %d B\n'
+        sys.stderr.write('⚠ 幂等账尾行不完整：%s 第 %d 行（%s），已自动截回 %d B'
+                         '（不可达态，可自动修复；显式处理：watch_client.py repair）\n'
                          % (self.cfg['journal'], lineno, why, end))
 
     def _journal_append(self, rec):
@@ -539,7 +681,8 @@ class Writer(threading.Thread):
                         'from_size': size, 'to_size': pre,
                         'tail_sha256': sha256_hex(tail), 'idem': rec.get('idem'),
                     })
-                    sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节\n'
+                    sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
+                                     '（可自动修复；显式处理：watch_client.py repair）\n'
                                      % (vs.name, size - pre))
                 continue
             chunk = os.pread(vs.fd, ln, pre)
@@ -586,7 +729,8 @@ class Writer(threading.Thread):
                 if self.journal_chain[k] != head:
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',
-                        '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）'
+                        '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）——疑似外部改动，'
+                        '需人工核对后再修（watch_client.py repair 只报不修）'
                         % (self.cfg['journal'], vs.name, k))
             elif (k == self.journal_count + 1 and jsize > 0
                   and self.journal_chain[-1] == prev):
@@ -600,17 +744,20 @@ class Writer(threading.Thread):
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',
                         '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（末条账丢失）；'
-                        '卷大小 %d 与账尾 %s 不符，无法判定末条是否已落卷·拒启'
+                        '卷大小 %d 与账尾 %s 不符，无法判定末条是否已落卷——'
+                        '疑似外部改动（卷上有未记账字节），需人工核对后再修'
                         % (self.cfg['journal'], vs.name, k, self.journal_count,
                            vs.size, '未知' if end is None else end))
                 sys.stderr.write(
                     '⚠ 幂等账尾记录丢失 1 条（卷 %s 锚点 #%d，实际 %d 条）；'
-                    '卷尾 %d B 与账尾相符（末条未落卷），放行\n'
+                    '卷尾 %d B 与账尾相符（末条未落卷），放行'
+                    '（不可达态，可自动修复；显式处理：watch_client.py repair）\n'
                     % (vs.name, k, self.journal_count, vs.size))
             else:
                 raise WatchError(
                     'E_JOURNAL_CORRUPT',
-                    '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（被清空/截短/中段删除）'
+                    '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（被清空/截短/中段删除）——'
+                    '疑似外部改动，需人工核对后再修（watch_client.py repair 只报不修）'
                     % (self.cfg['journal'], vs.name, k, self.journal_count))
 
     def _load_header(self, vs):

@@ -68,6 +68,7 @@ def make_env():
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     ns = Namespace(socket=cfg['socket'], token_file=cfg['token_file'], token=None,
                    host=None, port=0)
+    os.environ['DAYBOOK_WATCH_IDEM_FILE'] = os.path.join(tmp, 'idem')  # 幂等占位按测试隔离
     return tmp, cfg, cfg_path, ns
 
 
@@ -399,6 +400,160 @@ def test_client_idem_across_processes():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _client_cmd(cfg, body):
+    return [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'), 'append',
+            '--socket', cfg['socket'], '--token-file', cfg['token_file'],
+            '--volume', 'demo', '--kind', '报', '--title', '并发',
+            '--author', '皮特', '--body', body]
+
+
+def test_cli_idem_concurrent():
+    """双进程同时首投同载荷 20 轮：每轮只能落一条。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+        bad = 0
+        for i in range(20):
+            body = 'race-body-%02d' % i
+            cmd = _client_cmd(cfg, body)
+            a = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env=env)
+            b = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env=env)
+            a.communicate()
+            b.communicate()
+            text = open(cfg['volumes']['demo']['path'], encoding='utf-8').read()
+            if text.count(body) != 1:
+                bad += 1
+        print('READ IDEMRACE rounds=20 dup_rounds=%d' % bad)
+        check('双进程同载荷 20 轮均只落一条', bad == 0, bad)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_cli_idem_corrupt_claim():
+    """占位文件损坏：备份 + stderr 告警 + 重建；重建后同载荷仍沿用同号。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+        cmd = _client_cmd(cfg, 'corrupt-claim-body')
+        bad = list(cmd)
+        bad[bad.index('--socket') + 1] = os.path.join(tmp, 'nope.sock')
+        subprocess.run(bad, capture_output=True, text=True, env=env)   # 先占位再失败
+        d = os.environ['DAYBOOK_WATCH_IDEM_FILE'] + '.d'
+        claims = [os.path.join(d, n) for n in os.listdir(d)]
+        with open(claims[0], 'wb') as f:
+            f.write(b'\x00\xffbroken')
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        baks = [n for n in os.listdir(d) if '.bad.' in n]
+        r2 = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        o2 = json.loads(r2.stdout.strip().splitlines()[-1])
+        text = open(cfg['volumes']['demo']['path'], encoding='utf-8').read()
+        print('READ IDEMCORRUPT baks=%d warned=%s dup=%s count=%d'
+              % (len(baks), '损坏已备份重建' in r.stderr, o2.get('dup'),
+                 text.count('corrupt-claim-body')))
+        check('坏占位已备份', len(baks) >= 1)
+        check('stderr 明说备份重建', '损坏已备份重建' in r.stderr)
+        check('重建后同载荷沿用同号（dup）', o2.get('dup') is True)
+        check('只落一条', text.count('corrupt-claim-body') == 1)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair():
+    """repair：可判定残片修掉并备份；中段坏行只报不修。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    j = cfg['journal']
+    vol = cfg['volumes']['yj']['path']
+    cmd = [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'), 'repair',
+           '--config', cfg_path]
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '修一', '皮特', 'repair-0')
+        append(ns, 'yj', '报', '修二', '皮特', 'repair-1')
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        log.close()
+        with open(vol, 'ab') as f:
+            f.write(b'JUNK-TAIL')                 # 卷尾无终止行残片
+        raw = open(j, 'rb').read()
+        open(j, 'wb').write(raw + b'{"t":"I","vol":"yj"')   # 账尾无换行残片（未提交的意图）
+        vol_before = os.path.getsize(vol)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        rep = json.loads(r.stdout.strip().splitlines()[-1])
+        tails = [n for n in os.listdir(os.path.dirname(vol)) if '.tail.' in n]
+        print('READ REPAIR-SAFE rc=%d boot=%s vol %d->%d backups=%d'
+              % (r.returncode, rep.get('boot'), vol_before,
+                 os.path.getsize(vol), len(tails) + (1 if rep['journal']['backup'] else 0)))
+        check('残片修复后启动自检通过', r.returncode == 0 and rep.get('boot') == 'ok',
+              (r.returncode, rep.get('unrepairable')))
+        check('卷尾垃圾已截除', b'JUNK-TAIL' not in open(vol, 'rb').read())
+        check('坏账与卷尾都有备份',
+              bool(rep['journal']['backup']) and len(tails) >= 1)
+        # 中段坏行：只报不修
+        raw = open(j, 'rb').read().split(b'\n')
+        raw[0] = b'{bad-json}'
+        open(j, 'wb').write(b'\n'.join(raw))
+        before = open(j, 'rb').read()
+        r2 = subprocess.run(cmd, capture_output=True, text=True)
+        rep2 = json.loads(r2.stdout.strip().splitlines()[-1])
+        unchanged = open(j, 'rb').read() == before
+        print('READ REPAIR-TAMPER rc=%d unrepairable=%d unchanged=%s'
+              % (r2.returncode, len(rep2.get('unrepairable') or []), unchanged))
+        check('中段坏行只报不修', r2.returncode == 6 and rep2.get('unrepairable')
+              and unchanged)
+        check('报文明说人工核对', '人工核对' in r2.stdout or '人工核对' in r2.stderr)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_cli_idem_8way():
+    """8 进程：同载荷只 1 个号/1 条；8 个不同载荷 8 个号都在。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+        def burst(bodies):
+            procs = [subprocess.Popen(_client_cmd(cfg, b), stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, env=env)
+                     for b in bodies]
+            outs = [json.loads(q.communicate()[0].strip().splitlines()[-1]) for q in procs]
+            return outs
+        outs = burst(['same-body'] * 8)
+        text = open(cfg['volumes']['demo']['path'], encoding='utf-8').read()
+        idems = {o.get('idem') for o in outs}
+        burst(['diff-%d' % i for i in range(8)])
+        d = os.environ['DAYBOOK_WATCH_IDEM_FILE'] + '.d'
+        keys = len(os.listdir(d))
+        print('READ IDEM8 same_idems=%d same_entries=%d keys_after=%d'
+              % (len(idems), text.count('same-body'), keys))
+        check('8 进程同载荷只有 1 个 idem', len(idems) == 1, idems)
+        check('8 进程同载荷只落 1 条', text.count('same-body') == 1)
+        check('8 个不同载荷 8 个键都在', keys >= 9, keys)   # 同载荷 1 + 不同 8
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -585,6 +740,10 @@ def main():
     test_idem_conflict()
     test_journal_complete_tail_loss()
     test_client_idem_across_processes()
+    test_cli_idem_concurrent()
+    test_cli_idem_8way()
+    test_cli_idem_corrupt_claim()
+    test_repair()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

@@ -3,13 +3,18 @@
 # SPDX-License-Identifier: MIT
 """值守端客户端（v2）· 只组包，不写文件
 Watch client: builds requests only; it never touches a volume.
-★ 本件不得 import safeio / 落条 / append_one（规格 §1 禁止自动降级）。
+★ 本件不得 import safeio / 落条 / append_one 去写卷（规格 §1 禁止自动降级）；
+  唯一的本机写路径是显式 `repair` 子命令（离线维护，须先停值守端）。
+★ No safeio/append_one volume writes here (spec §1: no automatic fallback); the only local
+  write path is the explicit `repair` maintenance subcommand (offline; stop the daemon first).
 """
 import argparse
 import json
 import os
+import re
 import socket
 import sys
+import time
 import uuid
 
 from watch_proto import (
@@ -73,79 +78,124 @@ def _body(args):
 
 
 _IDEM_ENV = 'DAYBOOK_WATCH_IDEM_FILE'
-_IDEM_KEEP = 32
+_IDEM_KEEP = 512
+_IDEM_RE = re.compile(r'^[A-Za-z0-9_-]{16,64}$')
 
 
-def _idem_state_path(args):
-    """跨进程幂等号暂存：默认 ~/.daybook/watch_idem.json，可用环境变量覆盖。
-    Cross-process pending-idem store: ~/.daybook/watch_idem.json by default, env-overridable."""
+def _idem_base(args):
+    """幂等号占位目录的基路径：默认 ~/.daybook/watch_idem，环境变量可覆盖。
+    Base path of the per-fingerprint claim dir; ~/.daybook/watch_idem by default, env-overridable."""
     return (os.environ.get(_IDEM_ENV)
-            or os.path.join(os.path.expanduser('~'), '.daybook', 'watch_idem.json'))
+            or os.path.join(os.path.expanduser('~'), '.daybook', 'watch_idem'))
 
 
-def _load_idem_state(path):
+def _claim_path(args, fingerprint):
+    return os.path.join(_idem_base(args) + '.d', fingerprint)
+
+
+def _read_claim(path, tries=60):
+    """读到有效号为止（赢家可能正在写）。返回 '' 表示存在但坏/空。
+    Read until a valid key appears (the winner may still be writing); '' means bad/empty."""
+    for i in range(tries):
+        try:
+            with open(path, encoding='utf-8') as f:
+                v = f.read().strip()
+        except (OSError, ValueError):
+            return ''
+        if _IDEM_RE.match(v):
+            return v
+        if i == tries - 1:
+            return ''
+        time.sleep(0.01)
+    return ''
+
+
+def _backup_bad(path):
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    dst = '%s.bad.%s.%d' % (path, stamp, os.getpid())
     try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        os.replace(path, dst)
+        return dst
+    except OSError:
+        return None
 
 
-def _save_idem_state(path, state):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = '%s.tmp-%d' % (path, os.getpid())
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(state, f, ensure_ascii=False, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+def _prune_claims(d):
+    """占位只增不减会撑爆目录：超过上限按 mtime 删最旧的（失败忽略）。
+    Claims only grow; past the cap, drop the oldest by mtime (best effort)."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    if len(names) <= _IDEM_KEEP:
+        return
+    rows = []
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            rows.append((os.stat(p).st_mtime, p))
+        except OSError:
+            pass
+    rows.sort()
+    for _m, p in rows[:len(rows) - _IDEM_KEEP]:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def session_idem(args, fingerprint=None):
-    """本次会话的幂等号：有 --idem 原样用；没给则同一载荷跨进程沿用同一个号。
-    The session idempotency key: use --idem when given; otherwise reuse one key per payload
-    across processes, so a rerun after a lost receipt lands only once.
-    ★ 号在发请求**之前**落盘；拿到回执才清。失败/超时保留，下一次同载荷重跑照抄。
-    ★ The key is persisted **before** sending and cleared only on a receipt. A failure/timeout
-      keeps it, so the next identical run from any process reuses it."""
+    """按载荷指纹**原子占位**取幂等号：O_CREAT|O_EXCL 抢到的人写号，抢不到的人读它。
+    Atomically claim one key per payload fingerprint: the O_EXCL winner writes its key, the
+    loser reads it. No read-modify-write of a shared table.
+    ★ 占位不清：同载荷跨进程/跨时间默认沿用同号（重投即 dup）。要再落一条同文，
+      必须显式给新的 --idem。这是为「双进程同时首投不重复」付的代价。
+    ★ Claims persist: the same payload reuses the same key across processes and time. To
+      append identical text again, pass a fresh --idem."""
     idem = getattr(args, 'idem', None) or getattr(args, '_idem_session', None)
     if idem:
         return idem
-    path = _idem_state_path(args)
-    state = _load_idem_state(path) if fingerprint else {}
-    idem = state.get(fingerprint) if fingerprint else None
-    if not isinstance(idem, str) or not idem:
+    if not fingerprint:
         idem = uuid.uuid4().hex
-        if fingerprint:
-            state[fingerprint] = idem
-            if len(state) > _IDEM_KEEP:
-                for k in list(state)[:-_IDEM_KEEP]:
-                    state.pop(k, None)
-            try:
-                _save_idem_state(path, state)
-            except OSError:
-                pass
+        setattr(args, '_idem_session', idem)
+        return idem
+    path = _claim_path(args, fingerprint)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError as exc:
+        idem = uuid.uuid4().hex
+        sys.stderr.write('⚠ 幂等号目录不可用（%s），改用临时号 %s\n' % (exc, idem))
+        setattr(args, '_idem_session', idem)
+        return idem
+    for _attempt in range(5):
+        mine = uuid.uuid4().hex
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            seen = _read_claim(path)
+            if seen:
+                setattr(args, '_idem_session', seen)
+                return seen
+            bak = _backup_bad(path)        # 键存在但坏/空：备份后重抢，绝不静默绕过
+            if bak:
+                sys.stderr.write(
+                    '⚠ 幂等号文件损坏已备份重建：%s → %s；'
+                    '可能产生重复，请核对最近一条\n' % (path, bak))
+                continue
+            time.sleep(0.02)
+            continue
+        try:
+            os.write(fd, mine.encode('ascii'))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        setattr(args, '_idem_session', mine)
+        _prune_claims(os.path.dirname(path))
+        return mine
+    idem = uuid.uuid4().hex
+    sys.stderr.write('⚠ 幂等号占位连续失败，改用临时号 %s；重试请显式 --idem\n' % idem)
     setattr(args, '_idem_session', idem)
     return idem
-
-
-def forget_idem(args):
-    """拿到回执后清掉该载荷的待重试号；异常路径不清（重跑沿用）。
-    Drop the pending key once a receipt is in hand; never clear it on the failure path."""
-    fp = getattr(args, '_idem_fp', None)
-    if not fp or getattr(args, 'idem', None):
-        return
-    path = _idem_state_path(args)
-    state = _load_idem_state(path)
-    if fp in state:
-        state.pop(fp, None)
-        try:
-            _save_idem_state(path, state)
-        except OSError:
-            pass
 
 
 def cmd_append(args):
@@ -195,6 +245,13 @@ def cmd_ping(args):
     return request(args, {'op': 'ping'})
 
 
+def cmd_repair(args):
+    """离线修复：不连值守端，直接按配置修可判定的截尾（值守端须先停）。
+    Offline repair: no daemon call; fixes only provable truncations (stop the daemon first)."""
+    import watchd
+    return watchd.repair_config(args.config)
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--socket', help='AF_UNIX 套接字路径')
@@ -241,12 +298,16 @@ def build_parser():
 
     p = sub.add_parser('ping', parents=[common])
     p.set_defaults(func=cmd_ping)
+
+    p = sub.add_parser('repair')
+    p.add_argument('--config', required=True, help='值守端配置文件；离线修复用，须先停值守端')
+    p.set_defaults(func=cmd_repair)
     return ap
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if not args.socket and not (args.host and args.port):
+    if args.cmd != 'repair' and not args.socket and not (args.host and args.port):
         print(json.dumps(err(WatchError('E_BAD_FRAME', '须给 --socket 或 --host/--port')),
                          ensure_ascii=False))
         return 2
@@ -262,8 +323,13 @@ def main(argv=None):
                                '（同载荷会自动沿用同号）' % idem)
         print(json.dumps(out, ensure_ascii=False))
         return exit_code(exc.code)
+    if args.cmd == 'repair':
+        print(json.dumps(resp, ensure_ascii=False))
+        return 0 if resp.get('boot') == 'ok' and not resp.get('unrepairable') else 6
     if args.cmd == 'append':
-        forget_idem(args)
+        idem = getattr(args, '_idem_session', None) or getattr(args, 'idem', None)
+        if idem:
+            resp.setdefault('idem', idem)
     print(json.dumps(resp, ensure_ascii=False))
     return 0
 
