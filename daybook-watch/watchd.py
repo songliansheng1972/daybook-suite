@@ -118,14 +118,6 @@ class Journal:
             pass
 
 
-def _fsync_path(path):
-    fd = os.open(path, os.O_RDWR)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _fsync_dir(path):
     try:
         fd = os.open(path, os.O_RDONLY)
@@ -137,6 +129,20 @@ def _fsync_dir(path):
         pass
     finally:
         os.close(fd)
+
+
+def _read_fd(fd):
+    """按 offset 读完一个已打开句柄（pread），不按路径重开。
+    Read a whole already-open handle by offset (pread); never reopen by path."""
+    st = os.fstat(fd)
+    off, chunks = 0, []
+    while off < st.st_size:
+        blk = os.pread(fd, min(1 << 20, st.st_size - off), off)
+        if not blk:
+            break
+        chunks.append(blk)
+        off += len(blk)
+    return b''.join(chunks)
 
 
 def _now_str(numbered):
@@ -180,6 +186,7 @@ class Volume:
         self.header_last = None
         self.tickets = {}
         self.fatal = None
+        self.fd = None                  # 卷文件持久 fd：写后自检/读尾/复核一律走它
 
 
 # ── writer ────────────────────────────────────────────────────────────
@@ -273,6 +280,7 @@ class Writer(threading.Thread):
         self.repair = Journal(cfg['repair_journal'])
         intents, ticket_recs, aborted = self._load_journal()
         for vs in self.volumes.values():
+            vs.rel = vs.root.rel_of(vs.path, 'watchd')
             self._ensure_file(vs)
             self._ensure_legacy_head(vs)
             self._scan(vs)
@@ -395,25 +403,37 @@ class Writer(threading.Thread):
         self.journal_chain.append(self.journal_head)
 
     def _ensure_file(self, vs):
-        if not os.path.exists(vs.path):
-            os.close(os.open(vs.path, os.O_CREAT | os.O_WRONLY, 0o644))
+        """建卷并握住持久只读 fd：扫描/恢复/读尾/自检都走这个句柄，不按路径重开。
+        用 O_RDONLY 是因为闸常态把号卷封成 444；写窗口内的写句柄单独在闸内开。
+        Create the volume and hold one persistent read-only fd: scan/recover/tail/self-check all
+        go through it, never reopened by path. O_RDONLY because the gate usually seals numbered
+        volumes to 444; the write-capable fd is opened separately inside the gate window."""
+        dfd, name = vs.root._fd, vs.rel.parts[-1]
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError:
+            os.close(os.open(name, os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=dfd))
             _fsync_dir(vs.dir)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        vs.fd = fd
+
+    def _open_rw(self, vs):
+        """闸内开写句柄（根 fd + 相对名，不拼绝对路径）。
+        Open a write-capable handle inside the gate window, relative to the root fd."""
+        return os.open(vs.rel.parts[-1], os.O_RDWR | os.O_NOFOLLOW,
+                       dir_fd=vs.root._fd)
 
     def _ensure_legacy_head(self, vs):
-        if not vs.numbered or os.path.getsize(vs.path) > 0:
+        if not vs.numbered or os.fstat(vs.fd).st_size > 0:
             return
         head = [LEGACY_HEAD[0]] + [
             LEGACY_HEAD[1] % (vs.name, time.strftime('%Y-%m-%d')),
         ] + LEGACY_HEAD[2:]
         data = ('\n'.join(head) + '\n').encode('utf-8')
-        vs.rel = vs.root.rel_of(vs.path, 'watchd')
         vs.lr.write(vs.rel, data, mode=safeio.WriteMode.APPEND_CREATE, pad_newline=False)
 
     def _scan(self, vs):
-        try:
-            data = open(vs.path, 'rb').read()
-        except FileNotFoundError:
-            data = b''
+        data = _read_fd(vs.fd)
         text = data.decode('utf-8', 'replace')
         lines = text.split('\n')
         vs.size = len(data)
@@ -437,7 +457,58 @@ class Writer(threading.Thread):
                 and 'QJ-HEAD-END' in lines[5]):
             vs.legacy_block_sha = sha256_hex(
                 ('\n'.join(lines[:6]) + '\n').encode('utf-8'))
-        vs.rel = vs.root.rel_of(vs.path, 'watchd')
+
+    def _root_replaced(self, vs):
+        """路径现在是否仍指向持锁时打开的根 inode（mv 走并原地新建同名目录 ⇒ True）。
+        Does the path still name the root inode we locked? Replaced/renamed ⇒ True."""
+        try:
+            st = os.stat(vs.root.label)
+        except OSError:
+            return True
+        return (st.st_dev, st.st_ino) != vs.root.dev_ino
+
+    def _volume_replaced(self, vs):
+        """卷名在根 fd 下指向的 inode 是否仍是我们握着的那个文件。
+        Does the volume name under the root fd still name the file we hold?"""
+        try:
+            st = os.stat(vs.rel.parts[-1], dir_fd=vs.root._fd, follow_symlinks=False)
+        except OSError:
+            return True
+        cur = os.fstat(vs.fd)
+        return (st.st_dev, st.st_ino) != (cur.st_dev, cur.st_ino)
+
+    def _raise_replaced(self, vs):
+        if self._root_replaced(vs):
+            raise WatchError(
+                'E_ROOT_REPLACED',
+                '账本根（%s）已被 mv 走/替换：本进程的锁与句柄仍在旧 inode 上，'
+                '按路径写入会把回执说成假话，故拒绝（零写）' % vs.root.label)
+        if self._volume_replaced(vs):
+            raise WatchError(
+                'E_VOL_READONLY', '卷 %s 的文件已被替换（根内 %s）·拒绝写入'
+                % (vs.name, vs.rel.parts[-1]))
+
+    def _rollback(self, vs, pre, why, idem, fd=None):
+        """把未 ack 的残片截回 pre，并留修复账 + 废弃意图。
+        fd 必须是**写窗口内开的那个句柄**（闸封 444 后仍可 ftruncate）；缺省视为无写权限，不截。
+        Truncate an unacked residue back to `pre` via the write-window handle (still truncatable
+        after the gate re-seals 444) and leave repair records. Without `fd`, nothing is cut."""
+        size_now = os.fstat(vs.fd if fd is None else fd).st_size
+        if fd is None:
+            if size_now > pre:
+                sys.stderr.write('⚠ 无法截回：%s 无写句柄（残片 %d B 未清）\n'
+                                 % (vs.name, size_now - pre))
+        elif size_now > pre:
+            tail = os.pread(fd, size_now - pre, pre)
+            os.ftruncate(fd, pre)
+            os.fsync(fd)
+            self.repair.append({
+                't': 'R', 'vol': vs.name, 'at': _now_iso(),
+                'from_size': size_now, 'to_size': pre,
+                'tail_sha256': sha256_hex(tail), 'idem': idem,
+            })
+        self._journal_append({'t': 'A', 'vol': vs.name, 'idem': idem,
+                              'at': _now_iso(), 'why': str(why)[:200]})
 
     def _recover(self, vs, intents, aborted):
         cursor = None
@@ -450,16 +521,18 @@ class Writer(threading.Thread):
             # 只处理与已确认前缀相接的意图；更早的废弃意图不参与判定
             if pre != cursor:
                 continue
-            size = os.path.getsize(vs.path)
+            size = os.fstat(vs.fd).st_size
             if size < pre:
                 continue
             if size < pre + ln:
                 if size > pre:
-                    with open(vs.path, 'rb') as f:
-                        f.seek(pre)
-                        tail = f.read()
-                    os.truncate(vs.path, pre)
-                    _fsync_path(vs.path)
+                    tail = os.pread(vs.fd, size - pre, pre)
+                    tfd = self._open_rw(vs)
+                    try:
+                        os.ftruncate(tfd, pre)
+                        os.fsync(tfd)
+                    finally:
+                        os.close(tfd)
                     self.repair.append({
                         't': 'R', 'vol': vs.name, 'at': _now_iso(),
                         'from_size': size, 'to_size': pre,
@@ -468,9 +541,7 @@ class Writer(threading.Thread):
                     sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节\n'
                                      % (vs.name, size - pre))
                 continue
-            with open(vs.path, 'rb') as f:
-                f.seek(pre)
-                chunk = f.read(ln)
+            chunk = os.pread(vs.fd, ln, pre)
             if sha256_hex(chunk) != rec['entry_sha256']:
                 raise WatchError(
                     'E_LEDGER_INTEGRITY',
@@ -610,6 +681,9 @@ class Writer(threading.Thread):
                 raise WatchError('E_STALE', '卷指纹不符', current_digest=cur,
                                  current_size=vs.size)
 
+        # 写前身份核对：路径看得见的根/卷还必须是持锁/持 fd 的那一个，否则零写拒绝。
+        self._raise_replaced(vs)
+
         ticket = req.get('ticket')
         if ticket is not None and not vs.numbered:
             raise WatchError('E_TICKET', '无号卷不接受票')
@@ -673,35 +747,38 @@ class Writer(threading.Thread):
         }
         self._journal_append(intent)                  # 第 2 步：先记意图并 fsync
 
+        rwfd = None
         try:
             with self._gate_scope(vs, no):            # 第 3 步：写入 + fsync（G1）
+                rwfd = self._open_rw(vs)              # 闸内取写句柄（根 fd + 相对名）
                 vs.lr.write(vs.rel, entry, mode=safeio.WriteMode.APPEND_CREATE,
                             pad_newline=False)
         except Exception as exc:                      # noqa: BLE001
             # 未 ack 的一律退回：有残片就截回 pre，并留修复账；再记废弃意图。
-            size_now = os.path.getsize(vs.path)
-            if size_now > intent['pre_size']:
-                with open(vs.path, 'rb') as f:
-                    f.seek(intent['pre_size'])
-                    tail = f.read()
-                os.truncate(vs.path, intent['pre_size'])
-                _fsync_path(vs.path)
-                self.repair.append({
-                    't': 'R', 'vol': vs.name, 'at': _now_iso(),
-                    'from_size': size_now, 'to_size': intent['pre_size'],
-                    'tail_sha256': sha256_hex(tail), 'idem': idem,
-                })
-            self._journal_append({'t': 'A', 'vol': vs.name, 'idem': idem,
-                                  'at': _now_iso(), 'why': str(exc)[:200]})
+            self._rollback(vs, intent['pre_size'], exc, idem, fd=rwfd)
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
             raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
 
-        # 写后自检：偏移处字节哈希必须对得上，否则停机报红
-        with open(vs.path, 'rb') as f:
-            f.seek(intent['pre_size'])
-            back = f.read(len(entry))
-        if sha256_hex(back) != entry_sha:
-            vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
-            raise WatchError('E_SELFCHECK', vs.fatal)
+        try:
+            # 写后自检：按 offset 读**写窗口里同一个写句柄**，不按路径重开
+            back = os.pread(rwfd, len(entry), intent['pre_size'])
+            if sha256_hex(back) != entry_sha:
+                vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
+                self._rollback(vs, intent['pre_size'], vs.fatal, idem, fd=rwfd)
+                raise WatchError('E_SELFCHECK', vs.fatal)
+
+            # 写后根身份复核：写入期间根被 mv 走 ⇒ 回执若说成功就是假话。
+            # 截回旧 inode 到 pre（旧 inode 一字节未变），再明确报失败。
+            if self._root_replaced(vs):
+                why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
+                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
+                vs.fatal = why
+                raise WatchError('E_ROOT_REPLACED', why)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(rwfd)
 
         vs.size = intent['pre_size'] + len(entry)
         vs.total_nl += entry.count(b'\n')
@@ -809,10 +886,7 @@ class Writer(threading.Thread):
                 vs.header_fd = os.open(vs.header_path,
                                        os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             tail_n = min(4096, vs.size)
-            with open(vs.path, 'rb') as f:
-                if vs.size > tail_n:
-                    f.seek(vs.size - tail_n)
-                tail = f.read(tail_n)
+            tail = os.pread(vs.fd, tail_n, vs.size - tail_n)
             vs.header_seq += 1
             rec = {
                 'v': 1, 'seq': vs.header_seq, 'at': _now_iso(),
@@ -856,6 +930,10 @@ class Writer(threading.Thread):
                 with contextlib.suppress(OSError):
                     os.close(vs.header_fd)
                 vs.header_fd = None
+            if vs.fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(vs.fd)
+                vs.fd = None
         seen = set()
         for vs in self.volumes.values():
             if id(vs.lr) in seen:
@@ -909,10 +987,8 @@ def handle_request(app, req):
         if vs is None:
             raise WatchError('E_UNKNOWN_VOLUME', '卷不在配置卷表')
         n = max(0, min(int(req.get('bytes', 4096)), 65536))
-        with open(vs.path, 'rb') as f:
-            if vs.size > n:
-                f.seek(vs.size - n)
-            data = f.read(n)
+        off = vs.size - n if vs.size > n else 0
+        data = os.pread(vs.fd, vs.size - off, off)   # 同一卷句柄，不按路径重开
         return ok({'volume': vs.name, 'offset': vs.size - len(data),
                    'size': vs.size, 'sha256': sha256_hex(data),
                    'text': data.decode('utf-8', 'replace')})

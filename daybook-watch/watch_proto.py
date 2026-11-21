@@ -32,6 +32,7 @@ EXIT_CODES = {
     'E_CHECKSUM': 6,
     'E_ATTACHMENT': 6,
     'E_SELFCHECK': 6,
+    'E_ROOT_REPLACED': 6,
     'E_LEDGER_INTEGRITY': 6,
     'E_JOURNAL_CORRUPT': 6,
 }

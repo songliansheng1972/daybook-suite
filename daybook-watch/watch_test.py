@@ -183,6 +183,47 @@ def test_journal_corruption():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_root_swap():
+    """根被 mv 走 + 原地新建同名目录：追加必须失败，且旧 inode 一字节未变。
+    Root renamed away + a new same-named dir: the append must fail and the old inode must be
+    byte-for-byte unchanged (no "receipt says failed but bytes landed")."""
+    tmp, cfg, cfg_path, ns = make_env()
+    led = os.path.dirname(cfg['volumes']['yj']['path'])
+    p = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '根替换前', '皮特', 'before-swap')
+        time.sleep(0.2)
+        jsize0 = os.path.getsize(cfg['journal'])
+        old = os.path.join(tmp, 'ledger-old')
+        os.rename(led, old)
+        os.makedirs(led)                    # 新 inode；socket/token/lock 都在 tmp，不受影响
+        old_bytes = open(os.path.join(old, 'yj.txt'), 'rb').read()
+        jold = os.path.join(old, os.path.basename(cfg['journal']))
+        code = ''
+        try:
+            append(ns, 'yj', '报', '根替换后', '皮特', 'after-swap')
+        except WatchError as exc:
+            code = exc.code
+        new_bytes = (os.path.getsize(os.path.join(led, 'yj.txt'))
+                     if os.path.exists(os.path.join(led, 'yj.txt')) else -1)
+        old_same = open(os.path.join(old, 'yj.txt'), 'rb').read() == old_bytes
+        print('READ ROOTSWAP code=%s old_inode_same=%s new_root_bytes=%s journal_delta=%d'
+              % (code or 'OK', old_same, new_bytes,
+                 os.path.getsize(jold) - jsize0))
+        check('根替换后追加被拒且码为 E_ROOT_REPLACED', code == 'E_ROOT_REPLACED', code)
+        check('旧 inode 一字节未变', old_same)
+        check('新根未落字节', new_bytes in (-1, 0), new_bytes)
+        check('失败不记意图（幂等账不增）', os.path.getsize(jold) == jsize0)
+        check('根替换后值守端仍存活', wc.request(ns, {'op': 'ping'})['ok'])
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -364,6 +405,7 @@ def main():
         log.close()
 
     test_journal_corruption()
+    test_root_swap()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
