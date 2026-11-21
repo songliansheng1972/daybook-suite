@@ -72,23 +72,91 @@ def _body(args):
     return sys.stdin.read()
 
 
-def session_idem(args):
-    """本次会话的幂等号：给了 --idem 就原样复用；没给只生成一次，同一 args 上重试不换号。
-    The session idempotency key: reuse --idem when given; otherwise generate exactly once and
-    reuse it for retries on the same args object (a CLI process is one session).
-    ★ 回执丢失后重试必须沿用同一个号，否则会落两条同文条目。
-    ★ A retry after a lost receipt must reuse this key, or the volume gets two identical entries."""
+_IDEM_ENV = 'DAYBOOK_WATCH_IDEM_FILE'
+_IDEM_KEEP = 32
+
+
+def _idem_state_path(args):
+    """跨进程幂等号暂存：默认 ~/.daybook/watch_idem.json，可用环境变量覆盖。
+    Cross-process pending-idem store: ~/.daybook/watch_idem.json by default, env-overridable."""
+    return (os.environ.get(_IDEM_ENV)
+            or os.path.join(os.path.expanduser('~'), '.daybook', 'watch_idem.json'))
+
+
+def _load_idem_state(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_idem_state(path, state):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = '%s.tmp-%d' % (path, os.getpid())
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(state, f, ensure_ascii=False, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def session_idem(args, fingerprint=None):
+    """本次会话的幂等号：有 --idem 原样用；没给则同一载荷跨进程沿用同一个号。
+    The session idempotency key: use --idem when given; otherwise reuse one key per payload
+    across processes, so a rerun after a lost receipt lands only once.
+    ★ 号在发请求**之前**落盘；拿到回执才清。失败/超时保留，下一次同载荷重跑照抄。
+    ★ The key is persisted **before** sending and cleared only on a receipt. A failure/timeout
+      keeps it, so the next identical run from any process reuses it."""
     idem = getattr(args, 'idem', None) or getattr(args, '_idem_session', None)
-    if not idem:
+    if idem:
+        return idem
+    path = _idem_state_path(args)
+    state = _load_idem_state(path) if fingerprint else {}
+    idem = state.get(fingerprint) if fingerprint else None
+    if not isinstance(idem, str) or not idem:
         idem = uuid.uuid4().hex
-        setattr(args, '_idem_session', idem)
+        if fingerprint:
+            state[fingerprint] = idem
+            if len(state) > _IDEM_KEEP:
+                for k in list(state)[:-_IDEM_KEEP]:
+                    state.pop(k, None)
+            try:
+                _save_idem_state(path, state)
+            except OSError:
+                pass
+    setattr(args, '_idem_session', idem)
     return idem
+
+
+def forget_idem(args):
+    """拿到回执后清掉该载荷的待重试号；异常路径不清（重跑沿用）。
+    Drop the pending key once a receipt is in hand; never clear it on the failure path."""
+    fp = getattr(args, '_idem_fp', None)
+    if not fp or getattr(args, 'idem', None):
+        return
+    path = _idem_state_path(args)
+    state = _load_idem_state(path)
+    if fp in state:
+        state.pop(fp, None)
+        try:
+            _save_idem_state(path, state)
+        except OSError:
+            pass
 
 
 def cmd_append(args):
     body = _body(args).rstrip('\n')
+    fp = sha256_hex('\x00'.join(str(x if x is not None else '') for x in (
+        args.volume, args.kind, args.title, args.author, body,
+        getattr(args, 'to', None), getattr(args, 'summary', None),
+        getattr(args, 'ticket', None))))
+    args._idem_fp = fp
     req = {
-        'op': 'append', 'idem': session_idem(args),
+        'op': 'append', 'idem': session_idem(args, fp),
         'volume': args.volume, 'kind': args.kind, 'title': args.title,
         'author': args.author, 'body': body,
         'body_sha256': sha256_hex(body),
@@ -190,9 +258,12 @@ def main(argv=None):
             idem = getattr(args, '_idem_session', None) or getattr(args, 'idem', None)
             if idem:
                 out['idem'] = idem
-                out['hint'] = '重试请沿用原 --idem %s（不要换号）' % idem
+                out['hint'] = ('重试请沿用原 --idem %s，或原样重跑本命令'
+                               '（同载荷会自动沿用同号）' % idem)
         print(json.dumps(out, ensure_ascii=False))
         return exit_code(exc.code)
+    if args.cmd == 'append':
+        forget_idem(args)
     print(json.dumps(resp, ensure_ascii=False))
     return 0
 
