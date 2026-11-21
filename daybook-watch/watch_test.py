@@ -554,6 +554,128 @@ def test_cli_idem_8way():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _vol_stats(path):
+    data = open(path, 'rb').read()
+    return len(data), data.count(b'---\n')
+
+
+def _append_fake_intent(cfg, rec):
+    """手工补一条意图（保持 _prev 链），模拟「意图已 fsync、卷只写了一半」。"""
+    j = cfg['journal']
+    data = open(j, 'rb').read()
+    prev = sha256_hex(data.split(b'\n')[-2]) if data.endswith(b'\n') else ''
+    rec = dict(rec)
+    rec['_prev'] = prev
+    raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+    with open(j, 'ab') as f:
+        f.write(raw + b'\n')
+
+
+def _boot_stats(tmp, cfg_path, vol):
+    p, log = start_daemon(tmp, cfg_path)
+    stats = _vol_stats(vol)
+    p.send_signal(signal.SIGTERM)
+    p.wait(10)
+    log.close()
+    return stats
+
+
+def test_recovery_finalize_chain():
+    """崩溃→重启→再写→再重启→再写→再重启：三轮稳定，且旧意图被写终态。"""
+    # A：半条杀（卷有残片，意图 len 大于实际）
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'A', '皮特', 'body-A')
+        s0, n0 = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        _append_fake_intent(cfg, {
+            't': 'I', 'vol': 'yj', 'idem': 'x' * 32, 'no': 900, 'line': 1,
+            'line_sha256': '0' * 64, 'pre_size': s0, 'entry_sha256': '0' * 64,
+            'len': 248, 'digest_after': '0' * 64, 'digest_prev': '0' * 64,
+            'body_bytes': 10, 'body_sha256': sha256_hex('x'), 'at': '2026-01-01T00:00:00'})
+        with open(vol, 'ab') as f:
+            f.write(b'PARTIAL-HALF-ENTRY')
+        s1, n1 = _boot_stats(tmp, cfg_path, vol)          # 重启①
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'C', '皮特', 'body-C')
+        s2, n2 = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s3, n3 = _boot_stats(tmp, cfg_path, vol)          # 重启②
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'D', '皮特', 'body-D')
+        s4, n4 = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s5, n5 = _boot_stats(tmp, cfg_path, vol)          # 重启③
+        print('READ FINALIZE halfkill s=%d,%d,%d,%d,%d,%d entries=%d,%d'
+              % (s0, s1, s2, s3, s4, s5, n1, n5))
+        check('半条杀：重启①截回 pre', s1 == s0)
+        check('半条杀：再写后重启②不删已回执条', s3 == s2 and s3 > s0)
+        check('半条杀：第二轮再写/重启③仍稳定', s5 == s4 and s5 > s3)
+        check('三轮条目数只增不减', n5 >= n1)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # B：账先于卷（意图在，卷没写）→ 作废；随后写入再重启仍稳定
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'B0', '皮特', 'body-B0')
+        s0, _ = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        _append_fake_intent(cfg, {
+            't': 'I', 'vol': 'yj', 'idem': 'y' * 32, 'no': 901, 'line': 1,
+            'line_sha256': '0' * 64, 'pre_size': s0, 'entry_sha256': '0' * 64,
+            'len': 58, 'digest_after': '0' * 64, 'digest_prev': '0' * 64,
+            'body_bytes': 1, 'body_sha256': sha256_hex('y'), 'at': '2026-01-01T00:00:00'})
+        s1, _ = _boot_stats(tmp, cfg_path, vol)
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'B1', '皮特', 'body-B1')
+        s2, _ = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s3, _ = _boot_stats(tmp, cfg_path, vol)
+        print('READ FINALIZE journal-first s=%d,%d,%d,%d' % (s0, s1, s2, s3))
+        check('账先于卷：重启不写不截', s1 == s0)
+        check('账先于卷：再写后重启保留新条', s3 == s2 and s2 > s0)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # C：回执后账未落终态（committed 意图无 F）→ 重启补回执，同 idem dup，不重复写
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r = append(ns, 'yj', '报', 'C0', '皮特', 'body-C0', idem='z' * 32)
+        s0, _ = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s1, _ = _boot_stats(tmp, cfg_path, vol)           # 重启：应为该意图补 F(committed)
+        p, log = start_daemon(tmp, cfg_path)
+        d = append(ns, 'yj', '报', 'C0', '皮特', 'body-C0', idem='z' * 32)
+        s2, _ = _vol_stats(vol)
+        append(ns, 'yj', '报', 'C1', '皮特', 'body-C1')
+        s3, _ = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s4, _ = _boot_stats(tmp, cfg_path, vol)
+        print('READ FINALIZE committed-noF s=%d,%d,%d,%d,%d dup=%s'
+              % (s0, s1, s2, s3, s4, d.get('dup')))
+        check('回执后账未落：重启不改卷', s1 == s0)
+        check('重启后同 idem 仍 dup 且零写', d.get('dup') is True and s2 == s1)
+        check('再写后重启仍稳定', s4 == s3 and s3 > s2)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -744,6 +866,7 @@ def main():
     test_cli_idem_8way()
     test_cli_idem_corrupt_claim()
     test_repair()
+    test_recovery_finalize_chain()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

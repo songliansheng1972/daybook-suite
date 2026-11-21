@@ -346,6 +346,9 @@ class Writer(threading.Thread):
         self.journal_count = 0
         self.journal_head = ''
         self.journal_chain = ['']
+        self.journal_count_load = 0
+        self.journal_chain_load = ['']
+        self.journal_size_load = 0
         self.repair = None
         self.extra_lock_fd = None
         self.max_body = int(cfg['max_body'])
@@ -419,13 +422,13 @@ class Writer(threading.Thread):
             raise WatchError('E_GATE_REQUIRED', '号卷必须配置 gate_module（G3）')
         self.journal = Journal(cfg['journal'])
         self.repair = Journal(cfg['repair_journal'])
-        intents, ticket_recs, aborted = self._load_journal()
+        intents, ticket_recs, aborted, finalized = self._load_journal()
         for vs in self.volumes.values():
             vs.rel = vs.root.rel_of(vs.path, 'watchd')
             self._ensure_file(vs)
             self._ensure_legacy_head(vs)
             self._scan(vs)
-            self._recover(vs, intents.get(vs.name, []), aborted)
+            self._recover(vs, intents.get(vs.name, []), aborted, finalized)
             self._scan(vs)
             self._load_header(vs)
         self._verify_journal_anchors()
@@ -473,12 +476,15 @@ class Writer(threading.Thread):
         return rec, sha256_hex(raw), chained
 
     @staticmethod
-    def _journal_index(intents, tickets, aborted, rec):
+    def _journal_index(intents, tickets, aborted, finalized, rec, seq):
         t = rec.get('t')
         if t == 'I':
+            rec['seq'] = seq                 # 意图的账内行号：F 记录据此标记「已决」
             intents.setdefault(rec.get('vol'), []).append(rec)
         elif t == 'A':
             aborted.add((rec.get('vol'), rec.get('idem')))
+        elif t == 'F':
+            finalized[int(rec.get('seq') or 0)] = rec.get('state') or 'aborted'
         elif t in ('T', 'U', 'B'):
             tickets.setdefault(rec.get('vol'), []).append(rec)
 
@@ -490,6 +496,7 @@ class Writer(threading.Thread):
           Cost: ~90 B/line, and old-format rows in the middle are rejected; load stays O(n).
         ★ 读也走已打开的账 fd（pread），不按路径重开：根被换走时读的仍是同一 inode。"""
         intents, tickets, aborted = {}, {}, set()
+        finalized = {}
         path = self.cfg['journal']
         fd = self.journal.fd
         try:
@@ -499,7 +506,10 @@ class Writer(threading.Thread):
         data = os.pread(fd, size, 0) if size else b''
         self.journal_count, self.journal_head, self.journal_chain = 0, '', ['']
         if not data:
-            return intents, tickets, aborted
+            self.journal_count, self.journal_head, self.journal_chain = 0, '', ['']
+            self.journal_count_load, self.journal_chain_load = 0, ['']
+            self.journal_size_load = 0
+            return intents, tickets, aborted, finalized
         raw_lines = data.split(b'\n')
         tail = b'' if data.endswith(b'\n') else raw_lines.pop()
         if not tail:
@@ -511,7 +521,7 @@ class Writer(threading.Thread):
                 path, idx, raw, prev_hash, chained)
             chain.append(prev_hash)
             valid_end += len(raw) + 1
-            self._journal_index(intents, tickets, aborted, rec)
+            self._journal_index(intents, tickets, aborted, finalized, rec, idx)
         if tail:
             lineno = len(raw_lines) + 1
             try:
@@ -521,14 +531,17 @@ class Writer(threading.Thread):
                 self._truncate_journal(valid_end, lineno, str(exc))
             else:
                 chain.append(nxt_hash)
-                self._journal_index(intents, tickets, aborted, rec)
+                self._journal_index(intents, tickets, aborted, finalized, rec, lineno)
                 os.write(fd, b'\n')
                 os.fsync(fd)
                 sys.stderr.write('⚠ 幂等账末行缺换行，已补齐：%s 第 %d 行\n'
                                  % (path, lineno))
         self.journal_count, self.journal_head = len(chain) - 1, chain[-1]
         self.journal_chain = chain
-        return intents, tickets, aborted
+        # 锚点是「卷首头写下时」的账形：恢复期间追加的 F 记录不能参与比对。
+        self.journal_count_load, self.journal_chain_load = len(chain) - 1, list(chain)
+        self.journal_size_load = os.fstat(fd).st_size
+        return intents, tickets, aborted, finalized
 
     def _truncate_journal(self, end, lineno, why):
         size = os.fstat(self.journal.fd).st_size
@@ -656,19 +669,44 @@ class Writer(threading.Thread):
         self._journal_append({'t': 'A', 'vol': vs.name, 'idem': idem,
                               'at': _now_iso(), 'why': str(why)[:200]})
 
-    def _recover(self, vs, intents, aborted):
+    def _finalize(self, vs, rec, state, why):
+        """给一条被处理的意图写终态（append-only + fsync），后续重启不再拿卷长去猜。
+        Write a terminal state for a processed intent so later restarts never guess again."""
+        self._journal_append({
+            't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
+            'seq': int(rec.get('seq') or 0), 'state': state,
+            'at': _now_iso(), 'why': str(why)[:120],
+        })
+
+    def _recover(self, vs, intents, aborted, finalized):
         cursor = None
         for rec in intents:
+            seq = int(rec.get('seq') or 0)
+            pre, ln = int(rec['pre_size']), int(rec['len'])
             if (vs.name, rec.get('idem')) in aborted:
                 continue
-            pre, ln = int(rec['pre_size']), int(rec['len'])
+            # 已决的「未写/残片」意图：直接跳过，绝不再拿卷长去截后来已回执的字节。
+            # Already-finalized aborted intents are skipped: never truncate newer acked bytes.
+            if finalized.get(seq) == 'aborted':
+                if cursor is None:
+                    cursor = pre
+                continue
             if cursor is None:
                 cursor = pre
             # 只处理与已确认前缀相接的意图；更早的废弃意图不参与判定
             if pre != cursor:
+                self._finalize(vs, rec, 'aborted', '前序未落/不连续')
                 continue
             size = os.fstat(vs.fd).st_size
             if size < pre:
+                # 卷短于已确认前缀：先前已回执的字节没了，宁可拒启也不动。
+                raise WatchError(
+                    'E_LEDGER_INTEGRITY',
+                    '恢复：%s 卷长 %d 短于已确认前缀 %d——疑似回执后被删，拒启交人'
+                    % (vs.name, size, pre))
+            if size == pre:
+                if finalized.get(seq) != 'aborted':
+                    self._finalize(vs, rec, 'aborted', '未写（卷长 == pre）')
                 continue
             if size < pre + ln:
                 if size > pre:
@@ -687,6 +725,7 @@ class Writer(threading.Thread):
                     sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
                                      '（可自动修复；显式处理：watch_client.py repair）\n'
                                      % (vs.name, size - pre))
+                self._finalize(vs, rec, 'aborted', '残片已截回 pre')
                 continue
             chunk = os.pread(vs.fd, ln, pre)
             if sha256_hex(chunk) != rec['entry_sha256']:
@@ -713,14 +752,18 @@ class Writer(threading.Thread):
                 t = vs.tickets.get(int(rec['ticket']))
                 if t:
                     t['state'] = 'used'
+            if finalized.get(seq) != 'committed':
+                self._finalize(vs, rec, 'committed', '哈希相符，回执已补')
 
     def _verify_journal_anchors(self):
         """卷首锚点对账：账被清空/中段删改 ⇒ 拒启；仅最后一条丢失 ⇒ 放行并告警。
-        Header anchors vs journal: cleared/edit-in-middle ⇒ refuse; only the last record lost ⇒ warn."""
-        try:
-            jsize = os.fstat(self.journal.fd).st_size
-        except OSError:
-            jsize = 0
+        Header anchors vs journal: cleared/edit-in-middle ⇒ refuse; only the last record lost ⇒ warn.
+        ★ 必须对「载入时快照」比对：锚点是卷首头写下时的账形，恢复期追加的 F 记录不属于它。
+          Compare against the load-time snapshot: anchors describe the journal as it was when the
+          header was written; F records appended during recovery must not take part."""
+        jsize = getattr(self, 'journal_size_load', 0)       # 载入时账长（不含恢复期 F）
+        count_load = getattr(self, 'journal_count_load', self.journal_count)
+        chain_load = getattr(self, 'journal_chain_load', self.journal_chain)
         for vs in self.volumes.values():
             rec = vs.header_last or {}
             if 'idem_count' not in rec:
@@ -728,15 +771,15 @@ class Writer(threading.Thread):
             k = int(rec['idem_count'])
             head = rec.get('idem_head') or ''
             prev = rec.get('idem_prev') or ''
-            if k <= self.journal_count:
-                if self.journal_chain[k] != head:
+            if k <= count_load:
+                if chain_load[k] != head:
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',
                         '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）——疑似外部改动，'
                         '需人工核对后再修（watch_client.py repair 只报不修）'
                         % (self.cfg['journal'], vs.name, k))
-            elif (k == self.journal_count + 1 and jsize > 0
-                  and self.journal_chain[-1] == prev):
+            elif (k == count_load + 1 and jsize > 0
+                  and chain_load[-1] == prev):
                 # 末条账丢失：必须能证明「卷上没有它写的字节」才放行。
                 # 判据：卷大小 == 幸存账目能核对到的最后落点（max pre+len）。
                 # 判不出（该卷没有幸存意图）或卷更大（末条已落卷）⇒ 拒启。
@@ -749,19 +792,19 @@ class Writer(threading.Thread):
                         '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（末条账丢失）；'
                         '卷大小 %d 与账尾 %s 不符，无法判定末条是否已落卷——'
                         '疑似外部改动（卷上有未记账字节），需人工核对后再修'
-                        % (self.cfg['journal'], vs.name, k, self.journal_count,
+                        % (self.cfg['journal'], vs.name, k, count_load,
                            vs.size, '未知' if end is None else end))
                 sys.stderr.write(
                     '⚠ 幂等账尾记录丢失 1 条（卷 %s 锚点 #%d，实际 %d 条）；'
                     '卷尾 %d B 与账尾相符（末条未落卷），放行'
                     '（不可达态，可自动修复；显式处理：watch_client.py repair）\n'
-                    % (vs.name, k, self.journal_count, vs.size))
+                    % (vs.name, k, count_load, vs.size))
             else:
                 raise WatchError(
                     'E_JOURNAL_CORRUPT',
                     '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（被清空/截短/中段删除）——'
                     '疑似外部改动，需人工核对后再修（watch_client.py repair 只报不修）'
-                    % (self.cfg['journal'], vs.name, k, self.journal_count))
+                    % (self.cfg['journal'], vs.name, k, count_load))
 
     def _load_header(self, vs):
         try:
