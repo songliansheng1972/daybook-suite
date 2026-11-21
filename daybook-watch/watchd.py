@@ -601,11 +601,12 @@ class Writer(threading.Thread):
             self._recover(vs, intents.get(vs.name, []), aborted)   # 只读：只算不截
             self._load_header(vs)
         self._verify_journal_anchors()                             # 全部对账通过
-        self._apply_writes()                                       # 收尾：主账/缓存尾修复+F
+        self._precheck_plans()                                     # 待截计划只读复核
         for vs in self.volumes.values():
             self._ensure_legacy_head(vs)                           # 空号卷卷首（对账后）
             self._apply_plans(vs)                                  # 此时才允许 ftruncate
             self._scan(vs)
+        self._apply_writes()                                       # 收尾：主账/缓存尾修复+F
         for vs in self.volumes.values():
             for rec in ticket_recs.get(vs.name, []):
                 self._apply_ticket(vs, rec)
@@ -1188,12 +1189,55 @@ class Writer(threading.Thread):
                 % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
         self.pending_term = []
 
+    def _recheck_plan(self, vs, plan, fd):
+        """`ftruncate` 前就地复核：卷长必须仍等于规划时，待截区段哈希必须仍未变。
+        计划是只读阶段算的；期间任何外部追加/缩短/改写都会让计划越权（多砍已回执字节、
+        反向补零、留痕与实际不符），所以执行前必须重算。返回实截区段的哈希用于留痕。
+        Re-check immediately before `ftruncate`: the size must still equal the planning-time
+        size and the bytes in the cut segment must hash to the planned value. Anything else is
+        external interference; refuse with zero writes. Also forbids ever extending the file."""
+        pre, frm = plan['pre'], plan['from_size']
+        now = os.fstat(fd).st_size
+        if now != frm:
+            raise WatchError(
+                'E_LEDGER_INTEGRITY',
+                '恢复：%s 计划截回 %d B（规划时卷长 %d B），执行前实际 %d B——'
+                '期间被外部改动，零字节改动，拒启交人'
+                % (vs.name, pre, frm, now))
+        if now <= pre:
+            raise WatchError(
+                'E_LEDGER_INTEGRITY',
+                '恢复：%s 计划截回 %d B，执行前卷长仅 %d B——ftruncate 绝不允许扩展文件，'
+                '零字节改动，拒启交人' % (vs.name, pre, now))
+        seg = os.pread(fd, now - pre, pre)
+        got = sha256_hex(seg)
+        if got != plan['tail_sha256']:
+            raise WatchError(
+                'E_LEDGER_INTEGRITY',
+                '恢复：%s 待截区段 [%d,%d) 的字节哈希已变（规划 %s，实得 %s）——'
+                '期间被外部改动，零字节改动，拒启交人'
+                % (vs.name, pre, now, plan['tail_sha256'][:12], got[:12]))
+        return got
+
+    def _precheck_plans(self):
+        """全部待截计划在执行前先只读复核一遍；任一不过 ⇒ 还没写任何字节就拒启。
+        Read-only pre-check of every truncation plan; any failure refuses before any write."""
+        for vs in self.volumes.values():
+            for plan in self.plans.get(vs.name, []):
+                tfd = self._open_rw(vs)
+                try:
+                    self._recheck_plan(vs, plan, tfd)
+                finally:
+                    os.close(tfd)
+
     def _apply_plans(self, vs):
-        """全部对账通过后才执行：截尾 + 留痕。Truncate only after all checks passed."""
+        """全部对账通过后才执行：截尾 + 留痕。Truncate only after all checks passed.
+        ★ 紧挨 ftruncate 前再复核一次（长修窗口内可能被外部改动）；留痕用实截哈希。"""
         for plan in self.plans.get(vs.name, []):
             pre, frm = plan['pre'], plan['from_size']
             tfd = self._open_rw(vs)
             try:
+                actual = self._recheck_plan(vs, plan, tfd)   # 立刻，紧挨 ftruncate
                 os.ftruncate(tfd, pre)
                 os.fsync(tfd)
             finally:
@@ -1201,7 +1245,7 @@ class Writer(threading.Thread):
             self.repair.append({
                 't': 'R', 'vol': vs.name, 'at': _now_iso(),
                 'from_size': frm, 'to_size': pre,
-                'tail_sha256': plan['tail_sha256'], 'idem': plan['idem'],
+                'tail_sha256': actual, 'idem': plan['idem'],
             })
             sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
                              '（可自动修复；显式处理：watch_client.py repair）\n'

@@ -1441,6 +1441,80 @@ def test_repair_rebuild_term():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_plan_recheck_guards():
+    """红：_apply_plans 执行前必须就地复核计划（卷长 + 待截区段哈希），且绝不扩展文件。
+    三个构造：外部追加 / 外部缩短 / 区内改写 / 计划本身要扩展 ⇒ 全部拒启、卷一字不动。"""
+    import watchd
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    try:
+        with open(vol, 'wb') as f:
+            f.write(b'A' * 466 + b'B' * 56)          # 规划：截到 466（实截 56 B）
+        w = watchd.Writer.__new__(watchd.Writer)
+
+        class V:
+            name = 'yj'
+
+        plan = {'pre': 466, 'from_size': 522,
+                'tail_sha256': sha256_hex(b'B' * 56), 'idem': 'i' * 32}
+
+        def probe():
+            fd = os.open(vol, os.O_RDWR)
+            try:
+                return w._recheck_plan(V(), plan, fd)
+            finally:
+                os.close(fd)
+
+        got = probe()
+        with open(vol, 'ab') as f:                   # ① 外部追加 102 B
+            f.write(b'C' * 102)
+        c1 = m1 = ''
+        try:
+            probe()
+        except watchd.WatchError as exc:
+            c1, m1 = exc.code, exc.message
+        with open(vol, 'r+b') as f:                  # ② 外部缩到 456
+            f.truncate(456)
+        c2 = m2 = ''
+        try:
+            probe()
+        except watchd.WatchError as exc:
+            c2, m2 = exc.code, exc.message
+        with open(vol, 'r+b') as f:                  # ③ 区内 30 B 被换（卷长不变）
+            f.truncate(522)
+            f.seek(466)
+            f.write(b'X' * 30)
+        c3 = m3 = ''
+        try:
+            probe()
+        except watchd.WatchError as exc:
+            c3, m3 = exc.code, exc.message
+        with open(vol, 'r+b') as f:                  # ④ 计划本身要求扩展：绝不允许
+            f.truncate(466)
+        c4 = m4 = ''
+        fd4 = os.open(vol, os.O_RDWR)
+        try:
+            w._recheck_plan(V(), dict(plan, pre=466, from_size=466,
+                                      tail_sha256=sha256_hex(b'')), fd4)
+        except watchd.WatchError as exc:
+            c4, m4 = exc.code, exc.message
+        finally:
+            os.close(fd4)
+        print('READ RECHECK ok=%s append=%s/%s shrink=%s/%s swap=%s/%s grow=%s/%s'
+              % (got == plan['tail_sha256'], c1, '实际 624' in m1,
+                 c2, '实际 456' in m2, c3, '哈希已变' in m3, c4, '扩展' in m4))
+        check('计划相符时复核通过并返回实截哈希', got == plan['tail_sha256'])
+        check('外部追加 ⇒ E_LEDGER_INTEGRITY 且报实际大小', c1 == 'E_LEDGER_INTEGRITY'
+              and '实际 624' in m1, m1)
+        check('外部缩短 ⇒ E_LEDGER_INTEGRITY 且报实际大小', c2 == 'E_LEDGER_INTEGRITY'
+              and '实际 456' in m2, m2)
+        check('区内改写 ⇒ E_LEDGER_INTEGRITY（哈希已变）', c3 == 'E_LEDGER_INTEGRITY'
+              and '哈希已变' in m3, m3)
+        check('需要扩展的 ftruncate ⇒ 拒启', c4 == 'E_LEDGER_INTEGRITY' and '扩展' in m4, m4)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1650,6 +1724,7 @@ def main():
     test_truncate_after_reconcile()
     test_terminal_committed_conflict_no_truncation()
     test_repair_rebuild_term()
+    test_plan_recheck_guards()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
