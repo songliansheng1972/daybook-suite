@@ -901,6 +901,32 @@ def as_root(x, who='safeio'):
     return Root._from_dir_path(x, who), True
 
 
+# ── 锁等待默认值（CLI 旁路不得无限挂死）─────────────────────────────────
+# Lock-wait default: a CLI bypass must never hang forever on the daemon's root lock.
+# 语义：`locked(x)` 不传 timeout 时等这么久；超时抛 TimeoutError（入口转 E_ALREADY_RUNNING）。
+# 显式传 None 仍是「无限等待」——那是调用方自己的选择，不是默认。
+# Semantics: `locked(x)` without a timeout waits this long, then raises TimeoutError (entries
+# turn it into E_ALREADY_RUNNING). An explicit None still means "wait forever" — a caller's
+# deliberate choice, never the default.
+LOCK_TIMEOUT_ENV = 'DAYBOOK_LOCK_TIMEOUT'
+DEFAULT_LOCK_TIMEOUT = 5.0
+_UNSET = object()
+
+
+def lock_timeout():
+    """默认等锁秒数：DAYBOOK_LOCK_TIMEOUT 可覆盖；缺失/非法/非正数回落默认值。
+    Default lock-wait seconds; DAYBOOK_LOCK_TIMEOUT overrides. Missing/invalid/non-positive
+    values fall back to the default."""
+    raw = os.environ.get(LOCK_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_LOCK_TIMEOUT
+    try:
+        v = float(raw)
+    except ValueError:
+        return DEFAULT_LOCK_TIMEOUT
+    return v if v > 0 else DEFAULT_LOCK_TIMEOUT
+
+
 @contextlib.contextmanager
 def root_scope(x, who='safeio'):
     """句柄作用域：给 Root 就直接用（入口持有，**不关闭**）；给路径就临时打开、退出关闭。
@@ -915,7 +941,7 @@ def root_scope(x, who='safeio'):
 
 
 @contextlib.contextmanager
-def locked(x, timeout=None):
+def locked(x, timeout=_UNSET):
     """账本根**独占**锁上下文（没有共享锁这回事）。
     Ledger-root **exclusive** lock context (there is no shared-lock mode).
     同一账本根下所有写操作串行：线程间排队（threading.Lock），跨进程 flock 独占。
@@ -926,11 +952,16 @@ def locked(x, timeout=None):
     同线程再取（任意写法，只要指向同一 inode）⇒ 立即 RuntimeError，不等待、不静默放行。
     Re-acquiring in the same thread (any spelling that hits the same inode) ⇒ immediate
     RuntimeError — no waiting, no silent pass-through.
-    timeout 秒内拿不到则超时；None=阻塞等待。
+    timeout 缺省取 `lock_timeout()`（默认 5 秒，可用 DAYBOOK_LOCK_TIMEOUT 覆盖）：拿不到抛
+    TimeoutError，绝不无限挂死；显式传 None 才是无限等待。
+    Default timeout is `lock_timeout()` (5 s, override with DAYBOOK_LOCK_TIMEOUT): raise
+    TimeoutError instead of hanging; pass None explicitly to wait forever.
     `x` 可以是 Root（入口持有）或账本根路径（临时打开）。
     产出 LockedRoot（唯一写能力），调用方 `lr.write(...)`。
     `x` may be a Root (owned by the entry) or a ledger-root path (opened here). Yields the
     LockedRoot (the only write capability); the caller calls `lr.write(...)`."""
+    if timeout is _UNSET:
+        timeout = lock_timeout()
     with root_scope(x, 'safeio.locked') as ro:
         lr = ro.lock(timeout)
         try:

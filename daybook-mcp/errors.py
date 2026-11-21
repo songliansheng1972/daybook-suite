@@ -124,6 +124,12 @@ class WriteRefused(RuntimeFailure):
     A write-primitive refusal (root mismatch/escape/replaced/no lock) — runtime, not config."""
 
 
+class AlreadyRunning(ConfigError):
+    """账本根被别的写者（值守端）占着，等锁超时 ⇒ E_ALREADY_RUNNING，rc=2。
+    The ledger root is held by another writer (the watch daemon); the bounded lock wait timed
+    out ⇒ E_ALREADY_RUNNING, rc=2."""
+
+
 def exit_code(err):
     """错误 → 退出码（表里没有就当运行失败，绝不返回 0）。
     Error → exit code (unknown kinds are runtime failures; never 0)."""
@@ -157,6 +163,21 @@ def run_entry(fn, collect=None):
         return fn()
     except DaybookError as exc:
         errs = [exc] + (list(collect() or []) if collect else [])
+        top = worst(errs)
+        sys.stderr.write('★ 运行失败（rc=%d）：%s\n' % (exit_code(top), top))
+        return exit_code(top)
+    except TimeoutError as exc:
+        # 等锁超时 ≠ 系统错：值守端持根锁时 CLI 直写必须明确报「有人在跑」，rc=2。
+        # A lock-wait timeout is not a system fault: while the daemon holds the root lock the
+        # CLI must say "already running" (rc=2), not lump it into runtime failures (6).
+        msg = str(exc)
+        if 'lock timeout' in msg:
+            errs = [AlreadyRunning(
+                'E_ALREADY_RUNNING: %s——值守端在跑，本机 CLI 直写不再绕过它；'
+                '请改走值守端客户端（watch_client.py append）·重试请沿用原 --idem' % msg)]
+        else:
+            errs = [RuntimeFailure('%s: %s' % (type(exc).__name__, msg))]
+        errs += list(collect() or []) if collect else []
         top = worst(errs)
         sys.stderr.write('★ 运行失败（rc=%d）：%s\n' % (exit_code(top), top))
         return exit_code(top)

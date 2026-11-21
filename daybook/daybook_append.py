@@ -361,7 +361,7 @@ def append_one(path, kind, title, msg, author='未标', to=None,
         # No ledger root means no write: a warning cannot prevent a split lock; refuse as a
         # config error (the single boundary assigns the code).
         raise errors.ConfigError('未能确定账本根（请在账本目录下调用或设置 DAYBOOK_HOME）')
-    from safeio import root_scope, WriteMode, exclusive_held, held
+    from safeio import root_scope, WriteMode, exclusive_held, held, lock_timeout
     # ★ 步骤 2：根句柄由入口给出（Root）或由本函数临时打开；锁与写共用同一 inode。
     # ★ Step 2: the root handle comes from the entry (Root) or is opened here; the lock and
     #   the write share one inode.
@@ -404,7 +404,19 @@ def append_one(path, kind, title, msg, author='未标', to=None,
         # lease) ⇒ reuse the held token; never re-acquire (same-thread re-entry deadlocks).
         if exclusive_held(rt):
             return _emit(held(rt, 'daybook_append.append_one'))
-        with rt.lock() as lr:
+        # 有界等锁：值守端持根锁时本机 CLI 直写必须明确失败，不许无限挂死。
+        # 超时是「有人在写」而不是「配置错」：抛专用错，由 errors.run_entry 给 E_ALREADY_RUNNING(2)。
+        # Bounded wait: while the watch daemon holds the root lock, a local CLI write must fail
+        # loudly instead of hanging. A timeout means "someone else is writing", not a bad conf:
+        # a dedicated error → errors.run_entry maps it to E_ALREADY_RUNNING (2).
+        try:
+            lr_ctx = rt.lock(lock_timeout())
+        except TimeoutError:
+            raise errors.AlreadyRunning(
+                'E_ALREADY_RUNNING: 账本根（%s）已被占用——值守端在跑，本机 CLI 直写不再绕过它；'
+                '请改走值守端客户端（watch_client.py append --socket …）·重试请沿用原 --idem'
+                % rt.label) from None
+        with lr_ctx as lr:
             return _emit(lr)
 
 

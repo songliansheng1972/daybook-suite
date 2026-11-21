@@ -4405,7 +4405,7 @@ def _case_lock_assert(tmp):
     # Mutation ⑤: put a shared-lock branch back ⇒ the static criterion must go red
     def _has_shared(txt):
         return (_SHARED_TOKEN in txt) or ('LOCK_SH' in txt)
-    mut_shared = safeio_src.replace('def locked(x, timeout=None):',
+    mut_shared = safeio_src.replace('def locked(x, timeout=_UNSET):',
                                     'def locked(path, timeout=None, %sFalse):' % _SHARED_TOKEN)
     _ok('AK 变异⑤：保留 shared 分支 ⇒ 静态判据红',
         (not _has_shared(safeio_src)) and _has_shared(mut_shared),
