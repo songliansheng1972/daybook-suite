@@ -882,6 +882,17 @@ def test_forged_abort_not_masking():
         check('已回执首条仍 dup、不重复', d1.get('dup') is True and text.count('body-A') == 1)
         check('后续条目不被连坐、仍 dup', d2.get('dup') is True and text.count('body-B') == 1)
         check('启动时明确告警撤销错误终态', warn)
+        # 第二相：intent_sha 与意图行不符的 F ⇒ 直接拒启（绑定双验）
+        tl = _lines(_terminal_path(cfg))
+        bad = {'t': 'F', 'vol': 'yj', 'idem': r1['idem'], 'seq': 1,
+               'intent_sha': '0' * 64, 'state': 'aborted',
+               '_prev': sha256_hex(tl[-1]), 'at': '2026-01-01T00:00:01', 'why': 'bad-sha'}
+        with open(_terminal_path(cfg), 'ab') as f:
+            f.write(json.dumps(bad, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n')
+        rc, out = _boot_expect_fail(cfg_path)
+        print('READ FORGEDABORT-SHA rc=%d refused=%s'
+              % (rc, 'intent_sha' in out))
+        check('F 的 intent_sha 不符 ⇒ 拒启', rc == 2 and 'intent_sha' in out, out.strip()[-160:])
     finally:
         if p is not None and p.poll() is None:
             p.kill()
