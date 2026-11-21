@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: MIT
+"""daybook 值守端（v2）· 唯一写者
+daybook watch daemon (v2) · the single writer
+================================================
+本进程是**唯一**能写配置卷的进程：启动即双持锁（safeio 根目录锁 + 配置的额外锁），
+终身不放；所有写请求经一个有界队列交给唯一 writer 线程串行执行。
+
+三条硬约束（规格 v2）：
+  1. 每请求要么回执、要么明确拒绝码；不静默丢、不留半行（服务态）。
+  2. ack = 条目字节已 fsync 到卷；回执含条号、卷内行号、行/条 sha256、卷大小、卷指纹。
+  3. 写入字节与现有落条器/append_one 一致；卷仍是纯文本 append-only。
+
+辅助件（均可丢、可重建，不入卷形）：
+  .值守端.幂等账.jsonl   意图/票，append-only + fsync
+  .值守端.修复账.jsonl   恢复截尾留痕，append-only + fsync
+  .<卷名>.卷首头.jsonl   卷首头追加记录，读时取最后一条
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..', 'daybook'))
+import safeio  # noqa: E402
+
+from watch_proto import (  # noqa: E402
+    DEFAULT_MAX_BODY, DEFAULT_MAX_ENTRY, DEFAULT_QUEUE_MAX, MAX_FRAME, PROTO_V,
+    HEAD_RE, IDEM_RE, WatchError, chain_digest, decode_frame, encode_frame, err,
+    ok, sha256_hex,
+)
+
+LEGACY_HEAD = [
+    '==== QJ-HEAD-BEGIN · 卷首头派生区 · 勿手改（重刷：python3 工具/刷卷首.py）====',
+    '项目：%s　起 %s',
+    '最后更新：-（卷尾 #-）　｜　条目头 0（有号 0 · 无号 0）',
+    '号域 #0..#0（唯一 0 · 断 0 · 重 0 组）　｜　卷身 6 行 / 0 B',
+    '通读：①卷首 ②传令 --mine 〈我〉 ③决策条 ④近况 ⑤索引（…_条目索引.tsv）',
+    '==== QJ-HEAD-END ====',
+]
+
+
+# ── 配置与工具 ────────────────────────────────────────────────────────
+def load_config(path):
+    with open(path, encoding='utf-8') as f:
+        cfg = json.load(f)
+    vols = {}
+    for name, spec in (cfg.get('volumes') or {}).items():
+        if isinstance(spec, str):
+            spec = {'path': spec}
+        p = os.path.abspath(os.path.expanduser(spec['path']))
+        vols[name] = {'path': p, 'numbered': bool(spec.get('numbered'))}
+    if not vols:
+        raise WatchError('E_INTERNAL', '配置没有卷')
+    cfg['volumes'] = vols
+    cfg.setdefault('max_body', DEFAULT_MAX_BODY)
+    cfg.setdefault('max_entry', DEFAULT_MAX_ENTRY)
+    cfg.setdefault('queue_max', DEFAULT_QUEUE_MAX)
+    cfg.setdefault('group_window_ms', 0)
+    if not cfg.get('socket') and not cfg.get('listen'):
+        raise WatchError('E_INTERNAL', '配置须给 socket 或 listen')
+    if not cfg.get('token') and not cfg.get('token_file'):
+        raise WatchError('E_INTERNAL', '配置须给 token 或 token_file')
+    if cfg.get('gate_module'):
+        cfg['gate_module'] = os.path.abspath(os.path.expanduser(cfg['gate_module']))
+    first_dir = os.path.dirname(next(iter(vols.values()))['path'])
+    cfg.setdefault('journal', os.path.join(first_dir, '.值守端.幂等账.jsonl'))
+    cfg.setdefault('repair_journal', os.path.join(first_dir, '.值守端.修复账.jsonl'))
+    return cfg
+
+
+def read_token(cfg):
+    if cfg.get('token'):
+        return str(cfg['token'])
+    with open(os.path.expanduser(cfg['token_file']), encoding='utf-8') as f:
+        return f.read().strip()
+
+
+class Journal:
+    """append-only + 逐条 fsync 的 JSONL。"""
+
+    def __init__(self, path):
+        self.path = path
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+    def append(self, rec):
+        data = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n'
+        os.write(self.fd, data)
+        os.fsync(self.fd)
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def _fsync_path(path):
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _now_str(numbered):
+    return time.strftime('%Y-%m-%d %H:%M' if numbered else '%Y-%m-%d %H:%M:%S')
+
+
+def _now_iso():
+    return datetime.now().astimezone().isoformat(timespec='milliseconds')
+
+
+def _slug(title):
+    s = re.sub(r'[^\w\u4e00-\u9fff-]+', '_', title or 'att', flags=re.UNICODE)
+    return (s.strip('_') or 'att')[:24]
+
+
+class Volume:
+    def __init__(self, name, path, numbered):
+        self.name = name
+        self.path = path
+        self.dir = os.path.dirname(path)
+        self.numbered = numbered
+        self.root = None
+        self.lr = None
+        self.rel = None
+        self.size = 0
+        self.total_nl = 0
+        self.total_entries = 0
+        self.numbered_entries = 0
+        self.min_no = 0
+        self.max_no = 0
+        self.last_no = 0
+        self.last_time = ''
+        self.last_byte_nl = True
+        self.digest = sha256_hex(b'')
+        self.legacy_block_sha = None
+        self.header_path = os.path.join(
+            self.dir, '.%s.卷首头.jsonl' % os.path.basename(self.path))
+        self.header_fd = None
+        self.header_prev = ''
+        self.header_seq = 0
+        self.header_last = None
+        self.tickets = {}
+        self.fatal = None
+
+
+# ── writer ────────────────────────────────────────────────────────────
+class Writer(threading.Thread):
+    def __init__(self, cfg):
+        super().__init__(name='watchd-writer', daemon=True)
+        self.cfg = cfg
+        self.q = queue.Queue(maxsize=cfg['queue_max'])
+        self.ready = threading.Event()
+        self.start_error = None
+        self.volumes = {}
+        self.receipts = {}
+        self.idem_sha = {}
+        self.gate = None
+        self.journal = None
+        self.repair = None
+        self.extra_lock_fd = None
+        self.max_body = int(cfg['max_body'])
+        self.max_entry = int(cfg['max_entry'])
+
+    # ---- startup ----
+    def run(self):
+        try:
+            self._startup()
+        except Exception as exc:                     # noqa: BLE001
+            self.start_error = exc
+            self.ready.set()
+            return
+        self.ready.set()
+        while True:
+            job = self.q.get()
+            if job is None:
+                break
+            try:
+                self._dispatch(job)
+            except WatchError as exc:
+                job['result'] = err(exc)
+            except Exception as exc:                 # noqa: BLE001
+                traceback.print_exc()
+                job['result'] = err(WatchError('E_INTERNAL', str(exc)))
+            finally:
+                job['event'].set()
+            post = job.get('post')
+            if post is not None and job['result'].get('ok'):
+                self._write_header(post)
+        self._shutdown()
+
+    def _startup(self):
+        cfg = self.cfg
+        # G2：额外锁（起居注为 .起居注落条.lock），终身持有
+        if cfg.get('lock_file'):
+            lf = os.path.abspath(os.path.expanduser(cfg['lock_file']))
+            os.makedirs(os.path.dirname(lf), exist_ok=True)
+            self.extra_lock_fd = os.open(lf, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(self.extra_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise WatchError('E_ALREADY_RUNNING', '额外锁已被占用：%s' % lf)
+        # G2：safeio 根目录锁
+        roots = {}
+        for name, spec in cfg['volumes'].items():
+            vs = Volume(name, spec['path'], spec['numbered'])
+            os.makedirs(vs.dir, exist_ok=True)
+            rt = safeio.Root._from_dir_path(vs.dir, 'watchd')
+            key = rt.dev_ino
+            if key not in roots:
+                try:
+                    lr = rt.lock(timeout=0)
+                except TimeoutError:
+                    rt.close()
+                    raise WatchError('E_ALREADY_RUNNING', '账本根已被占用：%s' % vs.dir)
+                roots[key] = (rt, lr)
+            else:
+                rt.close()
+            vs.root, vs.lr = roots[key]
+            self.volumes[name] = vs
+        # G3：号卷必须有闸模块
+        if cfg.get('gate_module'):
+            spec = importlib.util.spec_from_file_location('watchd_gate', cfg['gate_module'])
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            if not hasattr(m, 'permit'):
+                raise WatchError('E_GATE_REQUIRED', '闸模块缺 permit()')
+            self.gate = m
+        if any(v.numbered for v in self.volumes.values()) and self.gate is None:
+            raise WatchError('E_GATE_REQUIRED', '号卷必须配置 gate_module（G3）')
+        self.journal = Journal(cfg['journal'])
+        self.repair = Journal(cfg['repair_journal'])
+        intents, ticket_recs, aborted = self._load_journal()
+        for vs in self.volumes.values():
+            self._ensure_file(vs)
+            self._ensure_legacy_head(vs)
+            self._scan(vs)
+            self._recover(vs, intents.get(vs.name, []), aborted)
+            self._scan(vs)
+            self._load_header(vs)
+        for vs in self.volumes.values():
+            for rec in ticket_recs.get(vs.name, []):
+                self._apply_ticket(vs, rec)
+            # 已落进卷的票号一律视为已用（防崩溃后复用旧票撞号）
+            for no, t in vs.tickets.items():
+                if t['state'] == 'reserved' and int(no) <= vs.max_no:
+                    t['state'] = 'used'
+            vs.last_no = max(vs.max_no, max([int(n) for n in vs.tickets] or [0]),
+                             vs.last_no)
+
+    def _load_journal(self):
+        intents, tickets, aborted = {}, {}, set()
+        try:
+            with open(self.cfg['journal'], encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    t = rec.get('t')
+                    if t == 'I':
+                        intents.setdefault(rec['vol'], []).append(rec)
+                    elif t == 'A':
+                        aborted.add((rec['vol'], rec.get('idem')))
+                    elif t in ('T', 'U', 'B'):
+                        tickets.setdefault(rec['vol'], []).append(rec)
+        except FileNotFoundError:
+            pass
+        return intents, tickets, aborted
+
+    def _ensure_file(self, vs):
+        if not os.path.exists(vs.path):
+            os.close(os.open(vs.path, os.O_CREAT | os.O_WRONLY, 0o644))
+            _fsync_dir(vs.dir)
+
+    def _ensure_legacy_head(self, vs):
+        if not vs.numbered or os.path.getsize(vs.path) > 0:
+            return
+        head = [LEGACY_HEAD[0]] + [
+            LEGACY_HEAD[1] % (vs.name, time.strftime('%Y-%m-%d')),
+        ] + LEGACY_HEAD[2:]
+        data = ('\n'.join(head) + '\n').encode('utf-8')
+        vs.rel = vs.root.rel_of(vs.path, 'watchd')
+        vs.lr.write(vs.rel, data, mode=safeio.WriteMode.APPEND_CREATE, pad_newline=False)
+
+    def _scan(self, vs):
+        try:
+            data = open(vs.path, 'rb').read()
+        except FileNotFoundError:
+            data = b''
+        text = data.decode('utf-8', 'replace')
+        lines = text.split('\n')
+        vs.size = len(data)
+        vs.total_nl = data.count(b'\n')
+        vs.last_byte_nl = data.endswith(b'\n')
+        vs.total_entries = vs.numbered_entries = 0
+        vs.min_no, vs.max_no, vs.last_time = 0, 0, ''
+        for line in lines:
+            m = HEAD_RE.match(line)
+            if not m:
+                continue
+            vs.total_entries += 1
+            vs.last_time = m.group(2)
+            if m.group(1):
+                n = int(m.group(1))
+                vs.numbered_entries += 1
+                vs.min_no = n if vs.min_no == 0 else min(vs.min_no, n)
+                vs.max_no = max(vs.max_no, n)
+        vs.digest = sha256_hex(data)
+        if (len(lines) >= 6 and 'QJ-HEAD-BEGIN' in lines[0]
+                and 'QJ-HEAD-END' in lines[5]):
+            vs.legacy_block_sha = sha256_hex(
+                ('\n'.join(lines[:6]) + '\n').encode('utf-8'))
+        vs.rel = vs.root.rel_of(vs.path, 'watchd')
+
+    def _recover(self, vs, intents, aborted):
+        cursor = None
+        for rec in intents:
+            if (vs.name, rec.get('idem')) in aborted:
+                continue
+            pre, ln = int(rec['pre_size']), int(rec['len'])
+            if cursor is None:
+                cursor = pre
+            # 只处理与已确认前缀相接的意图；更早的废弃意图不参与判定
+            if pre != cursor:
+                continue
+            size = os.path.getsize(vs.path)
+            if size < pre:
+                continue
+            if size < pre + ln:
+                if size > pre:
+                    with open(vs.path, 'rb') as f:
+                        f.seek(pre)
+                        tail = f.read()
+                    os.truncate(vs.path, pre)
+                    _fsync_path(vs.path)
+                    self.repair.append({
+                        't': 'R', 'vol': vs.name, 'at': _now_iso(),
+                        'from_size': size, 'to_size': pre,
+                        'tail_sha256': sha256_hex(tail), 'idem': rec.get('idem'),
+                    })
+                    sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节\n'
+                                     % (vs.name, size - pre))
+                continue
+            with open(vs.path, 'rb') as f:
+                f.seek(pre)
+                chunk = f.read(ln)
+            if sha256_hex(chunk) != rec['entry_sha256']:
+                raise WatchError(
+                    'E_LEDGER_INTEGRITY',
+                    '恢复：%s 偏移 %d 处字节与意图不符' % (vs.name, pre))
+            cursor = pre + ln
+            self.receipts[(vs.name, rec['idem'])] = {
+                'ok': True, 'v': PROTO_V, 'idem': rec['idem'], 'volume': vs.name,
+                'no': rec.get('no'), 'line': rec.get('line'),
+                'line_sha256': rec.get('line_sha256'),
+                'entry_sha256': rec['entry_sha256'], 'entry_bytes': ln,
+                'body_bytes': rec.get('body_bytes'),
+                'attachment': rec.get('attachment'),
+                'vol_size': pre + ln,
+                'vol_digest': 'sha256:' + rec['digest_after'],
+                'vol_digest_prev': 'sha256:' + rec['digest_prev'],
+                'fsync': True, 'dup': False,
+                'committed_at': rec.get('at'),
+            }
+            self.idem_sha[(vs.name, rec['idem'])] = rec.get('body_sha256')
+            if rec.get('ticket'):
+                t = vs.tickets.get(int(rec['ticket']))
+                if t:
+                    t['state'] = 'used'
+
+    def _load_header(self, vs):
+        try:
+            with open(vs.header_path, 'rb') as f:
+                raw_lines = f.read().split(b'\n')
+        except FileNotFoundError:
+            return
+        last, prev = None, ''
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            last, prev = rec, sha256_hex(line)
+        if last:
+            vs.header_last = last
+            vs.header_prev = prev
+            vs.header_seq = int(last.get('seq', 0))
+
+    def _apply_ticket(self, vs, rec):
+        no = int(rec['no'])
+        cur = vs.tickets.setdefault(no, {
+            'no': no, 'vol': vs.name, 'who': rec.get('who', ''),
+            'title': rec.get('title', ''), 'state': 'reserved',
+            'at': rec.get('at', ''),
+        })
+        if rec['t'] == 'U':
+            cur['state'] = 'used'
+        elif rec['t'] == 'B':
+            cur['state'] = 'burned'
+
+    # ---- dispatch ----
+    def _dispatch(self, job):
+        op, req = job['op'], job['req']
+        if op == 'append':
+            res = self._append(req)
+            job['post'] = self.volumes[req['volume']]
+        elif op == 'reserve':
+            res = self._reserve(req)
+        elif op == 'burn':
+            res = self._burn(req)
+        else:
+            raise WatchError('E_BAD_FRAME', '未知写操作：%s' % op)
+        job['result'] = res
+
+    def _volume(self, req):
+        name = req.get('volume')
+        vs = self.volumes.get(name)
+        if vs is None:
+            raise WatchError('E_UNKNOWN_VOLUME', '卷不在配置卷表：%r' % name)
+        return vs
+
+    def _validate_common(self, req):
+        for k in ('kind', 'title', 'author'):
+            if not str(req.get(k) or '').strip():
+                raise WatchError('E_BAD_FRAME', '缺字段 %s' % k)
+        if not IDEM_RE.match(str(req.get('idem') or '')):
+            raise WatchError('E_BAD_FRAME', 'idem 须 16–64 字符 [A-Za-z0-9_-]')
+
+    def _append(self, req):
+        vs = self._volume(req)
+        if vs.fatal:
+            raise WatchError('E_SELFCHECK', vs.fatal)
+        self._validate_common(req)
+        idem = req['idem']
+        dup = self.receipts.get((vs.name, idem))
+        if dup:
+            out = dict(dup)
+            out['dup'] = True
+            return ok(out)
+        body_b = str(req.get('body') or '').encode('utf-8')
+        body_sha = sha256_hex(body_b)
+        if req.get('body_sha256') and req['body_sha256'] != body_sha:
+            raise WatchError('E_CHECKSUM', 'body_sha256 不符')
+        old_sha = self.idem_sha.get((vs.name, idem))
+        if old_sha and old_sha != body_sha:
+            raise WatchError('E_IDEM_CONFLICT', '同 idem 不同正文')
+        if req.get('base_digest'):
+            cur = 'sha256:' + vs.digest
+            if req['base_digest'] != cur:
+                raise WatchError('E_STALE', '卷指纹不符', current_digest=cur,
+                                 current_size=vs.size)
+
+        ticket = req.get('ticket')
+        if ticket is not None and not vs.numbered:
+            raise WatchError('E_TICKET', '无号卷不接受票')
+        if vs.numbered:
+            if ticket is not None:
+                t = vs.tickets.get(int(ticket))
+                if not t or t['state'] != 'reserved':
+                    raise WatchError('E_TICKET', '票不可用：%r' % ticket)
+                if t['who'] and t['who'] != req['author']:
+                    raise WatchError('E_TICKET', '取票人与落条人不符')
+                no = int(ticket)
+            else:
+                no = max(vs.last_no, vs.max_no) + 1
+                vs.last_no = no
+        else:
+            no = None
+
+        pad = 1 if (vs.size > 0 and not vs.last_byte_nl) else 0
+        line = vs.total_nl + pad + (1 if vs.numbered else 0) + 1
+        attachment, entry_body = self._attachment(vs, req, body_b, no, line)
+        if len(entry_body.encode('utf-8')) > self.max_body and not attachment:
+            raise WatchError('E_TOO_LARGE', '正文超 max_body=%d' % self.max_body)
+
+        now = _now_str(vs.numbered)
+        if vs.numbered:
+            head = '[#%d] [%s] [%s] [%s] [%s]' % (
+                no, now, req['kind'], req['title'], req['author'])
+            if req.get('to'):
+                head += ' [致=%s]' % req['to']
+            if attachment:
+                head += ' [附件=%s sha256=%s bytes=%d]' % (
+                    attachment['path'], attachment['sha256'], attachment['bytes'])
+            entry = ('\n' + head + '\n' + entry_body + '\n---\n').encode('utf-8')
+        else:
+            head = '[%s] [%s] [%s] [%s] ' % (
+                now, req['kind'], req['title'], req['author'])
+            if req.get('to'):
+                head += '[致=%s] ' % req['to']
+            if attachment:
+                head += '[附件=%s sha256=%s bytes=%d] ' % (
+                    attachment['path'], attachment['sha256'], attachment['bytes'])
+            entry = (head + entry_body + '\n\n').encode('utf-8')
+        if pad:
+            entry = b'\n' + entry
+        if len(entry) > self.max_entry:
+            raise WatchError('E_TOO_LARGE', '整条超 max_entry=%d' % self.max_entry)
+
+        entry_sha = sha256_hex(entry)
+        head_sha = sha256_hex(head)
+        digest_prev = vs.digest
+        digest_after = chain_digest(digest_prev, entry_sha)
+        at = _now_iso()
+        intent = {
+            't': 'I', 'idem': idem, 'vol': vs.name, 'no': no, 'line': line,
+            'pre_size': vs.size, 'len': len(entry),
+            'entry_sha256': entry_sha, 'line_sha256': head_sha,
+            'digest_prev': digest_prev, 'digest_after': digest_after,
+            'body_sha256': body_sha, 'body_bytes': len(body_b),
+            'attachment': attachment, 'ticket': no if ticket is not None else None,
+            'at': at,
+        }
+        self.journal.append(intent)                   # 第 2 步：先记意图并 fsync
+
+        try:
+            with self._gate_scope(vs, no):            # 第 3 步：写入 + fsync（G1）
+                vs.lr.write(vs.rel, entry, mode=safeio.WriteMode.APPEND_CREATE,
+                            pad_newline=False)
+        except Exception as exc:                      # noqa: BLE001
+            # 未 ack 的一律退回：有残片就截回 pre，并留修复账；再记废弃意图。
+            size_now = os.path.getsize(vs.path)
+            if size_now > intent['pre_size']:
+                with open(vs.path, 'rb') as f:
+                    f.seek(intent['pre_size'])
+                    tail = f.read()
+                os.truncate(vs.path, intent['pre_size'])
+                _fsync_path(vs.path)
+                self.repair.append({
+                    't': 'R', 'vol': vs.name, 'at': _now_iso(),
+                    'from_size': size_now, 'to_size': intent['pre_size'],
+                    'tail_sha256': sha256_hex(tail), 'idem': idem,
+                })
+            self.journal.append({'t': 'A', 'vol': vs.name, 'idem': idem,
+                                 'at': _now_iso(), 'why': str(exc)[:200]})
+            raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
+
+        # 写后自检：偏移处字节哈希必须对得上，否则停机报红
+        with open(vs.path, 'rb') as f:
+            f.seek(intent['pre_size'])
+            back = f.read(len(entry))
+        if sha256_hex(back) != entry_sha:
+            vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
+            raise WatchError('E_SELFCHECK', vs.fatal)
+
+        vs.size = intent['pre_size'] + len(entry)
+        vs.total_nl += entry.count(b'\n')
+        vs.total_entries += 1
+        vs.numbered_entries += 1 if vs.numbered else 0
+        vs.last_byte_nl = entry.endswith(b'\n')
+        vs.last_time = now
+        vs.digest = digest_after
+        if no is not None:
+            vs.min_no = no if vs.min_no == 0 else min(vs.min_no, no)
+            vs.max_no = max(vs.max_no, no)
+            vs.last_no = max(vs.last_no, no)
+
+        receipt = {
+            'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
+            'no': no, 'line': line, 'line_sha256': head_sha,
+            'entry_sha256': entry_sha, 'entry_bytes': len(entry),
+            'body_bytes': len(body_b), 'attachment': attachment,
+            'vol_size': vs.size,
+            'vol_digest': 'sha256:' + digest_after,
+            'vol_digest_prev': 'sha256:' + digest_prev,
+            'fsync': True, 'dup': False, 'committed_at': at,
+        }
+        if no is not None:
+            receipt['cite'] = '#%d @%s · %s' % (no, now, req['author'])
+        self.receipts[(vs.name, idem)] = receipt
+        self.idem_sha[(vs.name, idem)] = body_sha
+        if ticket is not None:
+            vs.tickets[int(ticket)]['state'] = 'used'
+            self.journal.append({'t': 'U', 'vol': vs.name, 'no': int(ticket),
+                                 'at': at})
+        return ok(receipt)
+
+    def _attachment(self, vs, req, body_b, no, line):
+        if len(body_b) <= self.max_body:
+            return None, body_b.decode('utf-8')
+        summary = str(req.get('summary') or '')
+        if not summary:
+            raise WatchError('E_NEED_SUMMARY',
+                             '正文 %d B 超 max_body=%d，须给 summary'
+                             % (len(body_b), self.max_body))
+        if len(summary.encode('utf-8')) > self.max_body:
+            raise WatchError('E_NEED_SUMMARY', 'summary 超 max_body')
+        yyyymm = time.strftime('%Y%m')
+        rel_dir = '附件/%s' % yyyymm
+        abs_dir = os.path.join(vs.dir, '附件', yyyymm)
+        os.makedirs(abs_dir, exist_ok=True)
+        base = '%s-%s' % (no if no is not None else 'L%d' % line, _slug(req['title']))
+        name, n = base, 1
+        while os.path.exists(os.path.join(abs_dir, name)):
+            n += 1
+            name = '%s-%d' % (base, n)
+        rel = '%s/%s' % (rel_dir, name)
+        tmp = os.path.join(abs_dir, '.tmp-%s-%d' % (os.urandom(4).hex(), os.getpid()))
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(body_b)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, os.path.join(abs_dir, name))
+            _fsync_dir(abs_dir)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise WatchError('E_ATTACHMENT', '附件写失败：%s' % exc)
+        return {'path': rel, 'sha256': sha256_hex(body_b), 'bytes': len(body_b)}, summary
+
+    def _gate_scope(self, vs, no):
+        if self.gate is not None and vs.numbered:
+            return self.gate.permit(vs.path, intent=no)
+        return contextlib.nullcontext()
+
+    def _reserve(self, req):
+        vs = self._volume(req)
+        if not vs.numbered:
+            raise WatchError('E_TICKET', '无号卷不发票')
+        if not str(req.get('author') or '').strip():
+            raise WatchError('E_BAD_FRAME', '缺 author')
+        no = max(vs.last_no, vs.max_no) + 1
+        vs.last_no = no
+        at = _now_iso()
+        rec = {'t': 'T', 'vol': vs.name, 'no': no, 'who': req['author'],
+               'title': req.get('title', ''), 'at': at}
+        self.journal.append(rec)
+        vs.tickets[no] = {'no': no, 'vol': vs.name, 'who': req['author'],
+                          'title': req.get('title', ''), 'state': 'reserved',
+                          'at': at}
+        return ok({'ticket': no, 'no': no,
+                   'cite': '#%d @%s · %s' % (no, _now_str(True), req['author'])})
+
+    def _burn(self, req):
+        vs = self._volume(req)
+        no = int(req.get('ticket') or 0)
+        t = vs.tickets.get(no)
+        if not t or t['state'] != 'reserved':
+            raise WatchError('E_TICKET', '票不可废：%r' % req.get('ticket'))
+        t['state'] = 'burned'
+        self.journal.append({'t': 'B', 'vol': vs.name, 'no': no, 'at': _now_iso()})
+        return ok({'ticket': no, 'state': 'burned'})
+
+    # ---- header sidecar ----
+    def _write_header(self, vs):
+        try:
+            if vs.header_fd is None:
+                vs.header_fd = os.open(vs.header_path,
+                                       os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            tail_n = min(4096, vs.size)
+            with open(vs.path, 'rb') as f:
+                if vs.size > tail_n:
+                    f.seek(vs.size - tail_n)
+                tail = f.read(tail_n)
+            vs.header_seq += 1
+            rec = {
+                'v': 1, 'seq': vs.header_seq, 'at': _now_iso(),
+                'vol_size': vs.size, 'total_lines': vs.total_nl + 1,
+                'total_entries': vs.total_entries,
+                'numbered': vs.numbered_entries,
+                'unnum': vs.total_entries - vs.numbered_entries,
+                'min_no': vs.min_no, 'max_no': vs.max_no,
+                'last_no': vs.last_no, 'last_time': vs.last_time,
+                'legacy_block_sha256': vs.legacy_block_sha,
+                'tail_sha256': sha256_hex(tail),
+                'vol_digest': 'sha256:' + vs.digest,
+                'prev': vs.header_prev,
+            }
+            raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+            os.write(vs.header_fd, raw + b'\n')
+            os.fsync(vs.header_fd)
+            vs.header_prev = sha256_hex(raw)
+            vs.header_last = rec
+        except Exception as exc:                     # noqa: BLE001
+            sys.stderr.write('⚠ 卷首头追加失败（%s）：%s\n' % (vs.name, exc))
+
+    # ---- shutdown ----
+    def stop(self):
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            self.q.put(None)
+
+    def _shutdown(self):
+        if self.journal:
+            self.journal.close()
+        if self.repair:
+            self.repair.close()
+        for vs in self.volumes.values():
+            if vs.header_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(vs.header_fd)
+                vs.header_fd = None
+        seen = set()
+        for vs in self.volumes.values():
+            if id(vs.lr) in seen:
+                continue
+            seen.add(id(vs.lr))
+            with contextlib.suppress(Exception):
+                vs.lr.release()
+            with contextlib.suppress(Exception):
+                vs.root.close()
+        if self.extra_lock_fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(self.extra_lock_fd, fcntl.LOCK_UN)
+                os.close(self.extra_lock_fd)
+            self.extra_lock_fd = None
+
+
+# ── server ────────────────────────────────────────────────────────────
+def handle_request(app, req):
+    if not isinstance(req, dict):
+        raise WatchError('E_BAD_FRAME', '请求须是 JSON 对象')
+    if req.get('v') != PROTO_V:
+        raise WatchError('E_VERSION', '协议版本不支持：%r' % req.get('v'))
+    if not hmac.compare_digest(str(req.get('token') or ''), app.token):
+        raise WatchError('E_UNAUTH', 'token 缺失或错误')
+    op = req.get('op')
+    w = app.writer
+    if op in ('append', 'reserve', 'burn'):
+        job = {'op': op, 'req': req, 'event': threading.Event(), 'result': None}
+        try:
+            w.q.put_nowait(job)
+        except queue.Full:
+            raise WatchError('E_BUSY', '队列满')
+        if not job['event'].wait(60):
+            raise WatchError('E_INTERNAL', 'writer 超时')
+        res = job['result']
+        if res.get('ok'):
+            return res
+        raise WatchError(res['code'], res['message'], **(res.get('detail') or {}))
+    if op == 'ping':
+        return ok({'pong': True})
+    if op == 'stat':
+        name = req.get('volume')
+        if name:
+            vs = w.volumes.get(name)
+            if vs is None:
+                raise WatchError('E_UNKNOWN_VOLUME', '卷不在配置卷表')
+            return ok(_stat(vs))
+        return ok({'volumes': {n: _stat(v) for n, v in w.volumes.items()}})
+    if op == 'tail':
+        vs = w.volumes.get(req.get('volume'))
+        if vs is None:
+            raise WatchError('E_UNKNOWN_VOLUME', '卷不在配置卷表')
+        n = max(0, min(int(req.get('bytes', 4096)), 65536))
+        with open(vs.path, 'rb') as f:
+            if vs.size > n:
+                f.seek(vs.size - n)
+            data = f.read(n)
+        return ok({'volume': vs.name, 'offset': vs.size - len(data),
+                   'size': vs.size, 'sha256': sha256_hex(data),
+                   'text': data.decode('utf-8', 'replace')})
+    raise WatchError('E_BAD_FRAME', '未知 op：%r' % op)
+
+
+def _stat(vs):
+    return {'volume': vs.name, 'path': vs.path, 'numbered': vs.numbered,
+            'vol_size': vs.size, 'vol_digest': 'sha256:' + vs.digest,
+            'last_no': vs.last_no, 'total_lines': vs.total_nl + 1,
+            'total_entries': vs.total_entries,
+            'recovering': False, 'header': vs.header_last}
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(30)
+        try:
+            line = self.rfile.readline(MAX_FRAME + 1)
+            if not line:
+                return
+            if len(line) > MAX_FRAME:
+                raise WatchError('E_TOO_LARGE', '帧超限')
+            try:
+                req = decode_frame(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise WatchError('E_BAD_FRAME', 'JSON 解析失败')
+            resp = handle_request(self.server.app, req)
+        except WatchError as exc:
+            resp = err(exc)
+        except Exception as exc:                     # noqa: BLE001
+            traceback.print_exc()
+            resp = err(WatchError('E_INTERNAL', str(exc)))
+        try:
+            self.wfile.write(encode_frame(resp))
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 256          # 常态 100 并发；默认 backlog=5 会直接拒连
+
+
+class _TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 256
+
+
+class App:
+    def __init__(self, writer, token):
+        self.writer = writer
+        self.token = token
+
+
+def make_server(cfg, app):
+    if cfg.get('socket'):
+        path = os.path.abspath(os.path.expanduser(cfg['socket']))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        srv = _UnixServer(path, _Handler)
+        os.chmod(path, 0o600)
+        srv.app = app
+        return srv, path, None
+    host, port = cfg['listen'].rsplit(':', 1)
+    if host not in ('127.0.0.1', '::1', 'localhost'):
+        if not app.token:
+            raise WatchError('E_UNAUTH', '非回环监听必须带 token')
+    srv = _TCPServer((host, int(port)), _Handler)
+    srv.app = app
+    return srv, None, (host, int(port))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='daybook 值守端（唯一写者）')
+    ap.add_argument('--config', required=True, help='JSON 配置')
+    args = ap.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+        token = read_token(cfg)
+    except Exception as exc:                         # noqa: BLE001
+        print(json.dumps(err(WatchError('E_INTERNAL', str(exc))), ensure_ascii=False))
+        return 2
+    writer = Writer(cfg)
+    writer.start()
+    if not writer.ready.wait(30):
+        print(json.dumps(err(WatchError('E_INTERNAL', '启动超时')), ensure_ascii=False))
+        return 2
+    if writer.start_error is not None:
+        exc = writer.start_error
+        code = exc.code if isinstance(exc, WatchError) else 'E_INTERNAL'
+        print(json.dumps(err(WatchError(code, str(exc))), ensure_ascii=False))
+        writer.stop()
+        return 2
+    try:
+        server, sock_path, addr = make_server(cfg, App(writer, token))
+    except Exception as exc:                         # noqa: BLE001
+        print(json.dumps(err(WatchError('E_INTERNAL', str(exc))), ensure_ascii=False))
+        writer.stop()
+        return 2
+
+    def _stop(signum, frame):                        # noqa: ARG001
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    where = sock_path or ('%s:%d' % addr)
+    sys.stderr.write('值守端就绪：%s（%d 卷）\n' % (where, len(writer.volumes)))
+    sys.stderr.flush()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        writer.stop()
+        writer.join(10)
+        if sock_path:
+            with contextlib.suppress(OSError):
+                os.unlink(sock_path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

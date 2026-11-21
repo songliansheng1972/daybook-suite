@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: MIT
+"""值守端端到端自检（v2）
+- 收一条写一条、回执含 fsync/条号/行号/哈希/卷指纹
+- 幂等、附件、发票、并发、杀进程重启、半行
+用法：python3 daybook-watch/watch_test.py
+"""
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from argparse import Namespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import watch_client as wc  # noqa: E402
+from watch_proto import WatchError, sha256_hex  # noqa: E402
+
+WATCHD = os.path.join(HERE, 'watchd.py')
+FAIL = []
+
+
+def check(name, cond, detail=''):
+    print('%s %s%s' % ('PASS' if cond else 'FAIL', name, (' ｜ ' + str(detail)) if detail else ''))
+    if not cond:
+        FAIL.append(name)
+
+
+def make_env():
+    tmp = tempfile.mkdtemp(prefix='watchd-')
+    led = os.path.join(tmp, 'ledger')
+    os.makedirs(led)
+    with open(os.path.join(tmp, 'token'), 'w', encoding='utf-8') as f:
+        f.write('test-token\n')
+    os.chmod(os.path.join(tmp, 'token'), 0o600)
+    gate = os.path.join(tmp, 'fake_gate.py')
+    with open(gate, 'w', encoding='utf-8') as f:
+        f.write(
+            'import contextlib, os\n'
+            '@contextlib.contextmanager\n'
+            'def permit(path, intent=None):\n'
+            '    with open(os.path.join(os.path.dirname(__file__), "gate.called"), "a") as g:\n'
+            '        g.write("%s\\n" % intent)\n'
+            '    yield\n')
+    cfg = {
+        'socket': os.path.join(tmp, 'watchd.sock'),
+        'token_file': os.path.join(tmp, 'token'),
+        'lock_file': os.path.join(tmp, 'extra.lock'),
+        'gate_module': gate,
+        'journal': os.path.join(led, '.值守端.幂等账.jsonl'),
+        'repair_journal': os.path.join(led, '.值守端.修复账.jsonl'),
+        'max_body': 4096,
+        'volumes': {
+            'yj': {'path': os.path.join(led, 'yj.txt'), 'numbered': True},
+            'demo': {'path': os.path.join(led, 'demo.txt'), 'numbered': False},
+        },
+    }
+    cfg_path = os.path.join(tmp, 'watchd.json')
+    with open(cfg_path, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    ns = Namespace(socket=cfg['socket'], token_file=cfg['token_file'], token=None,
+                   host=None, port=0)
+    return tmp, cfg, cfg_path, ns
+
+
+def start_daemon(tmp, cfg_path):
+    log = open(os.path.join(tmp, 'daemon.log'), 'ab')
+    p = subprocess.Popen([sys.executable, WATCHD, '--config', cfg_path],
+                         stdout=log, stderr=log)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if p.poll() is not None:
+            break
+        try:
+            wc.request(Namespace(socket=json.load(open(cfg_path))['socket'],
+                                 token_file=json.load(open(cfg_path))['token_file'],
+                                 token=None, host=None, port=0), {'op': 'ping'}, 1)
+            return p, log
+        except WatchError:
+            time.sleep(0.1)
+    p.kill()
+    raise RuntimeError('值守端未就绪：\n%s'
+                       % open(os.path.join(tmp, 'daemon.log'), encoding='utf-8', errors='replace').read())
+
+
+def append(ns, vol, kind, title, author, body, **kw):
+    req = {'op': 'append', 'idem': kw.pop('idem', None) or os.urandom(16).hex(),
+           'volume': vol, 'kind': kind, 'title': title, 'author': author,
+           'body': body, 'body_sha256': sha256_hex(body)}
+    for k, v in kw.items():
+        if v is not None:
+            req[k] = v
+    return wc.request(ns, req)
+
+
+def head_line(path, marker):
+    with open(path, encoding='utf-8') as f:
+        for i, line in enumerate(f, 1):
+            if line.startswith(marker):
+                return i
+    return None
+
+
+def main():
+    tmp, cfg, cfg_path, ns = make_env()
+    yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
+    p, log = start_daemon(tmp, cfg_path)
+    try:
+        # 1. 无号卷：收一条写一条
+        r1 = append(ns, 'demo', '报', '第一条', '皮特', 'hello')
+        check('回执 ok/fsync', r1['ok'] and r1['fsync'] is True)
+        check('无号卷 no=null', r1['no'] is None)
+        first = open(demo, 'rb').read()
+        check('回执 vol_size=盘上大小', r1['vol_size'] == len(first), (r1['vol_size'], len(first)))
+        check('回执 entry_sha=盘上字节',
+              sha256_hex(first[:r1['entry_bytes']]) == r1['entry_sha256'])
+        check('回执 line=条头实际行号',
+              head_line(demo, '[20') == r1['line'], (head_line(demo, '[20'), r1['line']))
+
+        # 2. 幂等：同 idem 不产生第二条
+        key = 'k' * 32
+        a = append(ns, 'demo', '报', '幂等', '皮特', 'same', idem=key)
+        b = append(ns, 'demo', '报', '幂等', '皮特', 'same', idem=key)
+        check('重复投递 dup=true', b.get('dup') is True)
+        check('重复投递不增行', os.path.getsize(demo) == b['vol_size'])
+
+        # 3. 号卷：条号从 1 起、行号对齐
+        y1 = append(ns, 'yj', '报', '号卷一', '皮特', 'body-1')
+        check('号卷条号=1', y1['no'] == 1, y1.get('no'))
+        check('号卷行号=实际行号', head_line(yj, '[#1]') == y1['line'],
+              (head_line(yj, '[#1]'), y1['line']))
+        check('号卷闸被调用', os.path.exists(os.path.join(tmp, 'gate.called')))
+
+        # 4. 附件：超 4 KB 转附件，条目留摘要
+        big = 'x' * 5000
+        ya = append(ns, 'yj', '报', '大正文', '皮特', big, summary='摘要在此')
+        check('超限转附件', ya.get('attachment') is not None)
+        att = ya['attachment']
+        apath = os.path.join(os.path.dirname(yj), att['path'])
+        check('附件已落盘', os.path.exists(apath))
+        check('附件哈希相符', sha256_hex(open(apath, 'rb').read()) == att['sha256'])
+        text = open(yj, encoding='utf-8').read()
+        check('条目含附件引用', '[附件=%s sha256=%s bytes=%d]' % (
+            att['path'], att['sha256'], att['bytes']) in text)
+        check('条目正文是摘要', '摘要在此' in text)
+        os.unlink(apath)
+        check('附件缺失条目仍可读', '摘要在此' in open(yj, encoding='utf-8').read())
+
+        # 5. 发票：reserve → append 用票；未用票不会被复用
+        t = wc.request(ns, {'op': 'reserve', 'volume': 'yj', 'author': '皮特',
+                            'title': '预留'})
+        yt = append(ns, 'yj', '报', '凭票', '皮特', 'ticket-body', ticket=t['ticket'])
+        check('凭票落条用票号', yt['no'] == t['ticket'], (yt['no'], t['ticket']))
+        t2 = wc.request(ns, {'op': 'reserve', 'volume': 'yj', 'author': '皮特',
+                             'title': '弃票'})
+        y2 = append(ns, 'yj', '报', '跳票', '皮特', 'skip-body')
+        check('未用票跳号不复用', y2['no'] == t2['ticket'] + 1,
+              (y2['no'], t2['ticket']))
+
+        # 6. stat / tail
+        st = wc.request(ns, {'op': 'stat', 'volume': 'yj'})
+        check('stat 大小一致', st['vol_size'] == os.path.getsize(yj))
+        tl = wc.request(ns, {'op': 'tail', 'volume': 'yj', 'bytes': 128})
+        check('tail 哈希一致', tl['sha256'] == sha256_hex(open(yj, 'rb').read()[-128:]))
+
+        # 6b. G4：>PIPE_BUF（macOS 512）的条目仍走追加，不改 inode
+        ino = os.stat(demo).st_ino
+        rg = append(ns, 'demo', '报', '大条目', '皮特', 'y' * 2000)
+        check('G4 追加不改 inode', os.stat(demo).st_ino == ino)
+        check('G4 回执大小相符', rg['vol_size'] == os.path.getsize(demo))
+
+        # 6c. 卷指纹链连续
+        check('卷指纹逐条可续', ya['vol_digest_prev'] == y1['vol_digest'],
+              (y1['vol_digest'], ya['vol_digest_prev']))
+
+        # 6d. 明确拒绝码：缺 summary / 旧快照
+        try:
+            append(ns, 'yj', '报', '超限无摘要', '皮特', 'z' * 5000)
+            check('缺 summary 被拒', False)
+        except WatchError as exc:
+            check('缺 summary 被拒', exc.code == 'E_NEED_SUMMARY', exc.code)
+        try:
+            append(ns, 'demo', '报', '旧快照', '皮特', 'stale',
+                   base_digest='sha256:' + '0' * 64)
+            check('旧快照被拒', False)
+        except WatchError as exc:
+            check('旧快照被拒', exc.code == 'E_STALE', exc.code)
+
+        # 6e. 卷首头 sidecar：读时取最后一条
+        hp = os.path.join(os.path.dirname(yj), '.%s.卷首头.jsonl' % os.path.basename(yj))
+        recs = [json.loads(x) for x in open(hp, encoding='utf-8') if x.strip()]
+        check('卷首头为追加记录', len(recs) >= 2, len(recs))
+        check('卷首头末条与卷一致',
+              recs[-1]['vol_size'] == os.path.getsize(yj)
+              and recs[-1]['last_no'] == y2['no'])
+
+        # 7. 100 并发（常态目标）：每条都回执、条号/行号唯一
+        results, errors = [], []
+
+        def worker(i):
+            try:
+                results.append(append(ns, 'demo', '报', '并发%d' % i, '皮特', 'c%d' % i))
+            except Exception as exc:                 # noqa: BLE001
+                errors.append(exc)
+
+        ths = [threading.Thread(target=worker, args=(i,)) for i in range(100)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(30)
+        check('100 并发无错误', not errors, errors[:2])
+        check('100 并发全回执', len(results) == 100, len(results))
+        check('100 并发行号唯一', len({r['line'] for r in results}) == 100)
+        check('卷尾无半行', open(demo, 'rb').read().endswith(b'\n'))
+
+        # 8. 第二实例起不来（双锁）
+        p2 = subprocess.Popen([sys.executable, WATCHD, '--config', cfg_path],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            rc2 = p2.wait(10)
+        except subprocess.TimeoutExpired:
+            p2.kill()
+            rc2 = 0
+        check('第二实例被锁挡住', rc2 != 0, rc2)
+
+        # 9. kill -9 → 重启 → 续写不撞号、旧字节不动
+        before = open(yj, 'rb').read()
+        last = append(ns, 'yj', '报', '死前', '皮特', 'before-kill')
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        p, log = start_daemon(tmp, cfg_path)
+        after = append(ns, 'yj', '报', '重启后', '皮特', 'after-restart')
+        check('重启后条号递增', after['no'] == last['no'] + 1,
+              (after['no'], last['no']))
+        check('旧字节未改', open(yj, 'rb').read().startswith(before))
+        check('重启后卷尾完整', open(yj, 'rb').read().endswith(b'---\n'))
+    finally:
+        try:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        except Exception:                            # noqa: BLE001
+            p.kill()
+        log.close()
+
+    if FAIL:
+        print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
+        print('现场保留：%s' % tmp)
+        return 1
+    shutil.rmtree(tmp, ignore_errors=True)
+    print('\n全部通过')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
