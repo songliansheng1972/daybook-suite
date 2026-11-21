@@ -164,6 +164,10 @@ def test_journal_corruption():
     try:
         j = _seed_journal(tmp, cfg, cfg_path, ns, 2)
         size0 = os.path.getsize(j)
+        vol = cfg['volumes']['yj']['path']
+        end1 = open(vol, 'rb').read().find(b'---\n') + 4
+        with open(vol, 'r+b') as f:          # 模拟末条未落卷：卷只到第一条的终止行
+            f.truncate(end1)
         raw = open(j, 'rb').read()          # 先读进内存，再截断写回（顺序反了会读到空文件）
         open(j, 'wb').write(raw[:-40])
         p, log = start_daemon(tmp, cfg_path)
@@ -247,6 +251,146 @@ def test_client_idem_reuse():
         check('重试回执 dup=true', r2.get('dup') is True)
         check('重试只落一条', text.count('retry-body') == 1)
         check('--idem 原样生效', r3['idem'] == pin)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_idem_conflict():
+    """同 idem：同正文 dup=true 零写；不同正文 E_IDEM_CONFLICT 零写；重启后仍能判。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    demo = cfg['volumes']['demo']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        key = 'c' * 32
+        append(ns, 'demo', '报', '冲突', '皮特', 'same-body', idem=key)
+        size0 = os.path.getsize(demo)
+        b = append(ns, 'demo', '报', '冲突', '皮特', 'same-body', idem=key)
+        code1 = ''
+        try:
+            append(ns, 'demo', '报', '冲突', '皮特', 'other-body', idem=key)
+        except WatchError as exc:
+            code1 = exc.code
+        text = open(demo, encoding='utf-8').read()
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        log.close()
+        p, log = start_daemon(tmp, cfg_path)       # 重启：靠恢复出的 receipts 继续判
+        code2 = ''
+        try:
+            append(ns, 'demo', '报', '冲突', '皮特', 'other-body', idem=key)
+        except WatchError as exc:
+            code2 = exc.code
+        dup2 = append(ns, 'demo', '报', '冲突', '皮特', 'same-body', idem=key).get('dup')
+        text2 = open(demo, encoding='utf-8').read()
+        print('READ IDEMCONFLICT dup=%s code=%s restart=%s dup2=%s same=%d other=%d size_same=%s'
+              % (b.get('dup'), code1, code2, dup2, text2.count('same-body'),
+                 text2.count('other-body'), os.path.getsize(demo) == size0))
+        check('同 idem 同正文 dup=true', b.get('dup') is True)
+        check('同 idem 不同正文 E_IDEM_CONFLICT（在线）', code1 == 'E_IDEM_CONFLICT', code1)
+        check('冲突零写（旧正文仅一条、新正文零条）',
+              text.count('same-body') == 1 and 'other-body' not in text)
+        check('重启后不同正文仍 E_IDEM_CONFLICT', code2 == 'E_IDEM_CONFLICT', code2)
+        check('重启后同正文仍 dup=true', dup2 is True)
+        check('全程卷大小未变', os.path.getsize(demo) == size0)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_journal_complete_tail_loss():
+    """账在换行边界少一条完整记录：卷上有对应字节 ⇒ 拒启；卷也回退 ⇒ 放行。"""
+    # A1：账少一条、卷仍两条 ⇒ 判不出末条是否已落卷，必须拒启
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '种一', '皮特', 'seed-0')
+        append(ns, 'yj', '报', '种二', '皮特', 'seed-1')
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        log.close()
+        j = cfg['journal']
+        raw = open(j, 'rb').read()
+        open(j, 'wb').write(raw.rsplit(b'\n', 2)[0] + b'\n')   # 删最后一条完整行，留末尾换行
+        rc, out = _boot_expect_fail(cfg_path)
+        print('READ TAIL-LOSS-UNSAFE rc=%d refused=%s' % (rc, 'E_JOURNAL_CORRUPT' in out))
+        check('账尾完整少一条且卷有对应字节 ⇒ 拒启',
+              rc == 2 and 'E_JOURNAL_CORRUPT' in out and '无法判定' in out,
+              (rc, out.strip()[-160:]))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # A2：账少一条且卷也回退到最后一条已记账落点 ⇒ 放行并告警
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', '种一', '皮特', 'seed-0')
+        append(ns, 'yj', '报', '种二', '皮特', 'seed-1')
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        log.close()
+        j = cfg['journal']
+        raw = open(j, 'rb').read()
+        open(j, 'wb').write(raw.rsplit(b'\n', 2)[0] + b'\n')
+        with open(cfg['volumes']['yj']['path'], 'r+b') as f:
+            f.truncate(r1['vol_size'])
+        p, log = start_daemon(tmp, cfg_path)
+        logtxt = open(os.path.join(tmp, 'daemon.log'), encoding='utf-8',
+                      errors='replace').read()
+        print('READ TAIL-LOSS-SAFE boot=OK end_matches=%s'
+              % ('末条未落卷' in logtxt))
+        check('卷回退到账尾落点 ⇒ 正常启动', True)
+        check('启动告警点明末条未落卷', '末条未落卷' in logtxt, logtxt[-160:])
+        check('放行后可继续写', append(ns, 'yj', '报', '续写', '皮特', 'after-loss')['ok'])
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_client_idem_across_processes():
+    """跨进程：失败后原样重跑同一载荷，沿用原 idem，只落一条。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        state = os.path.join(tmp, 'idem.json')
+        env = dict(os.environ, DAYBOOK_WATCH_IDEM_FILE=state,
+                   PYTHONDONTWRITEBYTECODE='1')
+        base = [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'), 'append',
+                '--socket', cfg['socket'], '--token-file', cfg['token_file'],
+                '--volume', 'demo', '--kind', '报', '--title', '跨进程',
+                '--author', '皮特', '--body', 'xproc-body']
+        bad = list(base)
+        bad[bad.index('--socket') + 1] = os.path.join(tmp, 'nope.sock')
+        r1 = subprocess.run(bad, capture_output=True, text=True, env=env)
+        o1 = json.loads((r1.stdout or r1.stderr).strip().splitlines()[-1])
+        r2 = subprocess.run(base, capture_output=True, text=True, env=env)
+        o2 = json.loads(r2.stdout.strip().splitlines()[-1])
+        r3 = subprocess.run(base + ['--idem', o1['idem']], capture_output=True,
+                            text=True, env=env)
+        o3 = json.loads(r3.stdout.strip().splitlines()[-1])
+        text = open(cfg['volumes']['demo']['path'], encoding='utf-8').read()
+        print('READ XPROC fail_rc=%d idem=%s reuse=%s dup=%s body_count=%d'
+              % (r1.returncode, o1.get('idem'), o2.get('idem') == o1.get('idem'),
+                 o3.get('dup'), text.count('xproc-body')))
+        check('失败回执带原 idem', bool(o1.get('idem')) and r1.returncode == 69)
+        check('跨进程重跑沿用原 idem', o2.get('idem') == o1.get('idem'))
+        check('同 idem 再投 dup=true', o3.get('dup') is True)
+        check('只落一条', text.count('xproc-body') == 1)
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
@@ -438,6 +582,9 @@ def main():
     test_journal_corruption()
     test_root_swap()
     test_client_idem_reuse()
+    test_idem_conflict()
+    test_journal_complete_tail_loss()
+    test_client_idem_across_processes()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

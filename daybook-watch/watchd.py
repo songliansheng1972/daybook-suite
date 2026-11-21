@@ -186,6 +186,7 @@ class Volume:
         self.header_last = None
         self.tickets = {}
         self.fatal = None
+        self.fatal_code = 'E_SELFCHECK'   # 停机原因对应的码：换根报 E_ROOT_REPLACED，别报成自检
         self.fd = None                  # 卷文件持久 fd：写后自检/读尾/复核一律走它
 
 
@@ -553,6 +554,7 @@ class Writer(threading.Thread):
                 'line_sha256': rec.get('line_sha256'),
                 'entry_sha256': rec['entry_sha256'], 'entry_bytes': ln,
                 'body_bytes': rec.get('body_bytes'),
+                'body_sha256': rec.get('body_sha256'),
                 'attachment': rec.get('attachment'),
                 'vol_size': pre + ln,
                 'vol_digest': 'sha256:' + rec['digest_after'],
@@ -588,9 +590,23 @@ class Writer(threading.Thread):
                         % (self.cfg['journal'], vs.name, k))
             elif (k == self.journal_count + 1 and jsize > 0
                   and self.journal_chain[-1] == prev):
+                # 末条账丢失：必须能证明「卷上没有它写的字节」才放行。
+                # 判据：卷大小 == 幸存账目能核对到的最后落点（max pre+len）。
+                # 判不出（该卷没有幸存意图）或卷更大（末条已落卷）⇒ 拒启。
+                ends = [r['vol_size'] for (v, _), r in self.receipts.items()
+                        if v == vs.name]
+                end = max(ends) if ends else None
+                if end is None or vs.size != end:
+                    raise WatchError(
+                        'E_JOURNAL_CORRUPT',
+                        '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（末条账丢失）；'
+                        '卷大小 %d 与账尾 %s 不符，无法判定末条是否已落卷·拒启'
+                        % (self.cfg['journal'], vs.name, k, self.journal_count,
+                           vs.size, '未知' if end is None else end))
                 sys.stderr.write(
-                    '⚠ 幂等账尾记录丢失 1 条（卷 %s 锚点 #%d，实际 %d 条），按尾行截断放行\n'
-                    % (vs.name, k, self.journal_count))
+                    '⚠ 幂等账尾记录丢失 1 条（卷 %s 锚点 #%d，实际 %d 条）；'
+                    '卷尾 %d B 与账尾相符（末条未落卷），放行\n'
+                    % (vs.name, k, self.journal_count, vs.size))
             else:
                 raise WatchError(
                     'E_JOURNAL_CORRUPT',
@@ -660,21 +676,31 @@ class Writer(threading.Thread):
     def _append(self, req):
         vs = self._volume(req)
         if vs.fatal:
-            raise WatchError('E_SELFCHECK', vs.fatal)
+            raise WatchError(vs.fatal_code, vs.fatal)
         self._validate_common(req)
         idem = req['idem']
-        dup = self.receipts.get((vs.name, idem))
-        if dup:
-            out = dict(dup)
-            out['dup'] = True
-            return ok(out)
         body_b = str(req.get('body') or '').encode('utf-8')
         body_sha = sha256_hex(body_b)
         if req.get('body_sha256') and req['body_sha256'] != body_sha:
             raise WatchError('E_CHECKSUM', 'body_sha256 不符')
+        dup = self.receipts.get((vs.name, idem))
+        if dup:
+            # ★ 先比正文再回 dup：同 idem 不同正文是冲突，不是「重复投递」。
+            # ★ Compare the body before answering dup: same idem with a different body is a
+            #   conflict, not a replay. Zero write either way.
+            seen = dup.get('body_sha256') or self.idem_sha.get((vs.name, idem))
+            if seen and seen != body_sha:
+                raise WatchError(
+                    'E_IDEM_CONFLICT',
+                    '同 idem 不同正文（原 %s… 现 %s…）·本次零写' % (seen[:12], body_sha[:12]))
+            out = dict(dup)
+            out['dup'] = True
+            return ok(out)
         old_sha = self.idem_sha.get((vs.name, idem))
         if old_sha and old_sha != body_sha:
-            raise WatchError('E_IDEM_CONFLICT', '同 idem 不同正文')
+            raise WatchError('E_IDEM_CONFLICT',
+                             '同 idem 不同正文（原 %s… 现 %s…）·本次零写'
+                             % (old_sha[:12], body_sha[:12]))
         if req.get('base_digest'):
             cur = 'sha256:' + vs.digest
             if req['base_digest'] != cur:
@@ -765,6 +791,7 @@ class Writer(threading.Thread):
             # 写后自检：按 offset 读**写窗口里同一个写句柄**，不按路径重开
             back = os.pread(rwfd, len(entry), intent['pre_size'])
             if sha256_hex(back) != entry_sha:
+                vs.fatal_code = 'E_SELFCHECK'
                 vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
                 self._rollback(vs, intent['pre_size'], vs.fatal, idem, fd=rwfd)
                 raise WatchError('E_SELFCHECK', vs.fatal)
@@ -774,43 +801,57 @@ class Writer(threading.Thread):
             if self._root_replaced(vs):
                 why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
                 self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
+                vs.fatal_code = 'E_ROOT_REPLACED'
                 vs.fatal = why
                 raise WatchError('E_ROOT_REPLACED', why)
+
+            # 回执发出前最后一次核对（与构造回执相邻，一次 stat 的量级）：
+            # 核不过就回退，绝不让回执替旧 inode 背书。
+            # Final identity check right before the receipt: never let a receipt vouch for an
+            # inode the caller cannot see.
+            if self._root_replaced(vs) or self._volume_replaced(vs):
+                why = '账本根/卷在回执发出前被替换：%s' % vs.name
+                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
+                self._scan(vs)
+                vs.fatal_code = 'E_ROOT_REPLACED'
+                vs.fatal = why
+                raise WatchError('E_ROOT_REPLACED', why)
+
+            vs.size = intent['pre_size'] + len(entry)
+            vs.total_nl += entry.count(b'\n')
+            vs.total_entries += 1
+            vs.numbered_entries += 1 if vs.numbered else 0
+            vs.last_byte_nl = entry.endswith(b'\n')
+            vs.last_time = now
+            vs.digest = digest_after
+            if no is not None:
+                vs.min_no = no if vs.min_no == 0 else min(vs.min_no, no)
+                vs.max_no = max(vs.max_no, no)
+                vs.last_no = max(vs.last_no, no)
+
+            receipt = {
+                'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
+                'no': no, 'line': line, 'line_sha256': head_sha,
+                'entry_sha256': entry_sha, 'entry_bytes': len(entry),
+                'body_bytes': len(body_b), 'attachment': attachment,
+                'body_sha256': body_sha,
+                'vol_size': vs.size,
+                'vol_digest': 'sha256:' + digest_after,
+                'vol_digest_prev': 'sha256:' + digest_prev,
+                'fsync': True, 'dup': False, 'committed_at': at,
+            }
+            if no is not None:
+                receipt['cite'] = '#%d @%s · %s' % (no, now, req['author'])
+            self.receipts[(vs.name, idem)] = receipt
+            self.idem_sha[(vs.name, idem)] = body_sha
+            if ticket is not None:
+                vs.tickets[int(ticket)]['state'] = 'used'
+                self._journal_append({'t': 'U', 'vol': vs.name, 'no': int(ticket),
+                                      'at': at})
+            return ok(receipt)
         finally:
             with contextlib.suppress(OSError):
                 os.close(rwfd)
-
-        vs.size = intent['pre_size'] + len(entry)
-        vs.total_nl += entry.count(b'\n')
-        vs.total_entries += 1
-        vs.numbered_entries += 1 if vs.numbered else 0
-        vs.last_byte_nl = entry.endswith(b'\n')
-        vs.last_time = now
-        vs.digest = digest_after
-        if no is not None:
-            vs.min_no = no if vs.min_no == 0 else min(vs.min_no, no)
-            vs.max_no = max(vs.max_no, no)
-            vs.last_no = max(vs.last_no, no)
-
-        receipt = {
-            'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
-            'no': no, 'line': line, 'line_sha256': head_sha,
-            'entry_sha256': entry_sha, 'entry_bytes': len(entry),
-            'body_bytes': len(body_b), 'attachment': attachment,
-            'vol_size': vs.size,
-            'vol_digest': 'sha256:' + digest_after,
-            'vol_digest_prev': 'sha256:' + digest_prev,
-            'fsync': True, 'dup': False, 'committed_at': at,
-        }
-        if no is not None:
-            receipt['cite'] = '#%d @%s · %s' % (no, now, req['author'])
-        self.receipts[(vs.name, idem)] = receipt
-        self.idem_sha[(vs.name, idem)] = body_sha
-        if ticket is not None:
-            vs.tickets[int(ticket)]['state'] = 'used'
-            self._journal_append({'t': 'U', 'vol': vs.name, 'no': int(ticket),
-                                  'at': at})
-        return ok(receipt)
 
     def _attachment(self, vs, req, body_b, no, line):
         if len(body_b) <= self.max_body:
