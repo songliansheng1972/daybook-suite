@@ -158,6 +158,18 @@ class TerminalJournal(Journal):
         self.count += 1
 
 
+def _uniq_backup(base):
+    """备份名唯一化：首份原始字节永不被后来的同秒备份覆盖（加 -1、-2… 后缀）。
+    Make backup names unique so a second run in the same second can never overwrite the
+    first snapshot of the original bytes."""
+    if not os.path.exists(base):
+        return base
+    i = 1
+    while os.path.exists('%s-%d' % (base, i)):
+        i += 1
+    return '%s-%d' % (base, i)
+
+
 def _fsync_dir(path):
     try:
         fd = os.open(path, os.O_RDONLY)
@@ -335,7 +347,7 @@ def repair_config(path, rebuild_term=False):
                 fp = cfg.get(key)
                 if not fp or not os.path.exists(fp):
                     continue
-                bak = '%s.bak.%s' % (fp, stamp)
+                bak = _uniq_backup('%s.bak.%s' % (fp, stamp))
                 shutil.copyfile(fp, bak)
                 _fsync_dir(os.path.dirname(fp) or '.')
                 fd = os.open(fp, os.O_RDWR)

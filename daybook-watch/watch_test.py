@@ -1515,6 +1515,42 @@ def test_plan_recheck_guards():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_rebuild_term_backup_unique():
+    """黄：同秒两次 repair --rebuild-term 不得覆盖首份原始备份。"""
+    import watchd
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'A', '皮特', 'body-A')
+        append(ns, 'yj', '报', 'B', '皮特', 'body-B')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, cfg['volumes']['yj']['path'])
+        tp = _terminal_path(cfg)
+        orig = open(tp, 'rb').read()
+        real = watchd.time.strftime
+        watchd.time.strftime = lambda fmt, *a: (
+            '20260101_000000' if fmt == '%Y%m%d_%H%M%S' else real(fmt, *a))
+        try:
+            r1 = watchd.repair_config(cfg_path, rebuild_term=True)
+            r2 = watchd.repair_config(cfg_path, rebuild_term=True)
+        finally:
+            watchd.time.strftime = real
+        d = os.path.dirname(tp)
+        baks = sorted(n for n in os.listdir(d) if n.startswith('.值守端.终态账.jsonl.bak.'))
+        first_ok = [n for n in baks if open(os.path.join(d, n), 'rb').read() == orig]
+        print('READ BAKUNIQ n=%d names=%s orig_kept=%s runs=%s,%s'
+              % (len(baks), baks, bool(first_ok),
+                 r1['terminal_rebuild']['cleared'].get('terminal', {}).get('backup'),
+                 r2['terminal_rebuild']['cleared'].get('terminal', {}).get('backup')))
+        check('同秒两次重建产生两份不同备份', len(baks) >= 2, baks)
+        check('首份原始字节未被覆盖', bool(first_ok), baks)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1725,6 +1761,7 @@ def main():
     test_terminal_committed_conflict_no_truncation()
     test_repair_rebuild_term()
     test_plan_recheck_guards()
+    test_rebuild_term_backup_unique()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
