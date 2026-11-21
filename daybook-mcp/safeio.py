@@ -596,6 +596,10 @@ class LockedRoot:
                         finally:
                             os.close(rfd)
                 os.write(tfd, data)
+                # G1（值守端规格 v2）：追加即持久化。回执声称「fsync 已完成」时，
+                # 必须真有一条 fsync 落在这条 append 之后，否则回执是假话。
+                # G1: append is made durable here; a receipt that says "fsynced" must be true.
+                os.fsync(tfd)
                 try:
                     now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                 except OSError:
@@ -689,6 +693,7 @@ class LockedRoot:
                     finally:
                         os.close(rfd)
             os.write(tfd, data)
+            os.fsync(tfd)                                    # G1 · see the POSIX branch
             try:
                 now = os.stat(full)
             except OSError:

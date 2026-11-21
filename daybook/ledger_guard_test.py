@@ -1480,8 +1480,8 @@ _CLOSURE_EXEMPT = {
     ('safeio.py', 'lock', 'acquire', 470): 'mx.acquire()：线程互斥量获取（_proc_mutex）',
     ('safeio.py', 'lock', 'acquire', 472): 'mx.acquire()：线程互斥量获取（_proc_mutex）',
     ('safeio.py', 'lock', 'release', 494): 'mx.release()：线程互斥量释放',
-    ('safeio.py', 'release', 'release', 865): '_proc_mutex(key).release()：线程互斥量释放',
-    ('safeio.py', 'update', 'read', 835): 'self.root.read(rel)：Root 根内读取',
+    ('safeio.py', 'release', 'release', 870): '_proc_mutex(key).release()：线程互斥量释放',
+    ('safeio.py', 'update', 'read', 840): 'self.root.read(rel)：Root 根内读取',
 }
 
 
