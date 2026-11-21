@@ -1058,8 +1058,17 @@ class Writer(threading.Thread):
             raise WatchError('E_NEED_SUMMARY', 'summary 超 max_body')
         yyyymm = time.strftime('%Y%m')
         rel_dir = '附件/%s' % yyyymm
-        abs_dir = os.path.join(vs.dir, '附件', yyyymm)
-        os.makedirs(abs_dir, exist_ok=True)
+        att_root = os.path.join(vs.dir, '附件')
+        abs_dir = os.path.join(att_root, yyyymm)
+        # 多级目录逐级落盘：新建「附件/」要 fsync 卷目录，新建月份目录要 fsync「附件/」；
+        # 否则掉电可能丢整个月目录，条目在而附件指针悬空。已存在的层级不重复 fsync。
+        # Persist each newly created level's *parent* entry; existing levels are not re-fsynced.
+        if not os.path.isdir(att_root):
+            os.makedirs(att_root, exist_ok=True)
+            _fsync_dir(vs.dir)
+        if not os.path.isdir(abs_dir):
+            os.makedirs(abs_dir, exist_ok=True)
+            _fsync_dir(att_root)
         base = '%s-%s' % (no if no is not None else 'L%d' % line, _slug(req['title']))
         name, n = base, 1
         while os.path.exists(os.path.join(abs_dir, name)):

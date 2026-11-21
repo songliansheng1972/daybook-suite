@@ -686,6 +686,81 @@ def test_recovery_finalize_chain():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_attachment_mkdir_fsync():
+    """新建月份目录：逐级 fsync 父目录项（卷目录 ← 附件/，附件/ ← 月份）；
+    目录已存在时不重复 fsync。"""
+    import watchd
+    tmp = tempfile.mkdtemp(prefix='attachfsync-')
+    calls = []
+    orig = watchd._fsync_dir
+    watchd._fsync_dir = lambda p: calls.append(os.path.abspath(p))
+    try:
+        class V:                      # 最小卷替身：_attachment 只用到 vs.dir
+            dir = tmp
+        w = watchd.Writer.__new__(watchd.Writer)
+        w.max_body = 64
+        body = ('x' * 200).encode('utf-8')
+        req = {'title': '附件 fsync', 'summary': '摘要'}
+        att = os.path.join(tmp, '附件')
+        mon = os.path.join(att, time.strftime('%Y%m'))
+        w._attachment(V(), req, body, None, 1)
+        first = list(calls)
+        print('READ ATTACHFSYNC first=%d targets=%s'
+              % (len(first), ','.join(os.path.relpath(p, tmp) for p in first)))
+        check('首次：父目录项 fsync 两次（卷目录、附件/）',
+              first[:2] == [os.path.abspath(tmp), os.path.abspath(att)], first)
+        check('首次：叶子目录也 fsync', first[-1] == os.path.abspath(mon), first)
+        check('附件/ 与月份目录都已创建', os.path.isdir(att) and os.path.isdir(mon))
+        calls.clear()
+        w._attachment(V(), req, body, None, 1)
+        print('READ ATTACHFSYNC second=%d targets=%s'
+              % (len(calls), ','.join(os.path.relpath(p, tmp) for p in calls)))
+        check('目录已存在：只 fsync 叶子目录，不重复父目录',
+              calls == [os.path.abspath(mon)], calls)
+    finally:
+        watchd._fsync_dir = orig
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_attachment_missing_dir():
+    """条目在、附件目录被人为删掉：重启 boot=OK，条目与摘要仍完整可读（规格 §3）。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['demo']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        body = 'B' * 5000
+        r = append(ns, 'demo', '报', '大正文', '皮特', body, summary='摘要-5000')
+        att_dir = os.path.join(os.path.dirname(vol), '附件')
+        files = [os.path.join(root, n) for root, _, names in os.walk(att_dir) for n in names]
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        shutil.rmtree(att_dir)
+        boot = 'OK'
+        try:
+            p, log = start_daemon(tmp, cfg_path)
+        except RuntimeError as exc:
+            boot = 'FAIL:%s' % str(exc).strip().splitlines()[-1][:80]
+            p = None
+        text = ''
+        if boot == 'OK':
+            text = wc.request(ns, {'op': 'tail', 'volume': 'demo', 'bytes': 8192}).get('text', '')
+        print('READ ATTACHMISS boot=%s att_files=%d title=%s summary=%s ptr=%s'
+              % (boot, len(files), '大正文' in text, '摘要-5000' in text,
+                 '[附件=' in text))
+        check('删掉附件目录后重启 boot=OK', boot == 'OK', boot)
+        check('条目与摘要仍完整可读', '大正文' in text and '摘要-5000' in text)
+        check('条目仍保留附件指针', '[附件=' in text)
+        check('删目录前附件确实已落盘', len(files) == 1, files)
+        check('附件条目回执含附件', r.get('attachment') is not None)
+    finally:
+        if p is not None and p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        if log is not None:
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -877,6 +952,8 @@ def main():
     test_cli_idem_corrupt_claim()
     test_repair()
     test_recovery_finalize_chain()
+    test_attachment_mkdir_fsync()
+    test_attachment_missing_dir()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
