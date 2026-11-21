@@ -450,6 +450,8 @@ class Writer(threading.Thread):
         self.receipts = {}
         self.idem_sha = {}
         self.vol_end = {}          # 恢复后每卷可核对的最后落点（含作废意图的 pre）
+        self.plans = {}            # 待截清单：全部对账通过后才执行 ftruncate
+        self.plan_end = {}         # 按待截清单模拟出的卷长
         self.gate = None
         self.journal = None
         self.terminal = None
@@ -551,10 +553,12 @@ class Writer(threading.Thread):
             self._ensure_file(vs)
             self._ensure_legacy_head(vs)
             self._scan(vs)
-            self._recover(vs, intents.get(vs.name, []), aborted)
-            self._scan(vs)
+            self._recover(vs, intents.get(vs.name, []), aborted)   # 只读：只算不截
             self._load_header(vs)
-        self._verify_journal_anchors()
+        self._verify_journal_anchors()                             # 全部对账通过
+        for vs in self.volumes.values():
+            self._apply_plans(vs)                                  # 此时才允许 ftruncate
+            self._scan(vs)
         for vs in self.volumes.values():
             for rec in ticket_recs.get(vs.name, []):
                 self._apply_ticket(vs, rec)
@@ -1013,14 +1017,18 @@ class Writer(threading.Thread):
         return None
 
     def _recover(self, vs, intents, aborted):
+        """**只读**恢复：算清回执、落点与待截清单，绝不动卷字节。
+        任何 ftruncate 都必须等全部对账（锚点条数/链头/卷长/覆盖检查/终态冲突）通过后，
+        由 `_apply_plans` 作为收尾动作执行。Read-only recovery: compute everything first;
+        truncation happens only after all reconciliation passes, in `_apply_plans`."""
         cursor = None
+        size = os.fstat(vs.fd).st_size
         for idx, rec in enumerate(intents):
             seq = int(rec.get('seq') or 0)
             pre, ln = int(rec['pre_size']), int(rec['len'])
             idem = rec.get('idem')
             if (vs.name, idem) in aborted:
                 continue
-            size = os.fstat(vs.fd).st_size
             if size < pre:
                 # 卷短于已确认前缀：先前已回执的字节没了，宁可拒启也不动。
                 raise WatchError(
@@ -1029,10 +1037,18 @@ class Writer(threading.Thread):
                     % (vs.name, size, pre))
             complete = (size >= pre + ln
                         and sha256_hex(os.pread(vs.fd, ln, pre)) == rec['entry_sha256'])
-            if self.finalized.get(seq) == 'aborted':
+            fin = self.finalized.get(seq)
+            if fin == 'committed' and not complete:
+                # 终态缓存说已提交，卷上却不足/不符：冲突。先拒启，绝不先截后报。
+                raise WatchError(
+                    'E_LEDGER_INTEGRITY',
+                    '恢复：%s 意图 #%d 的终态缓存记 committed，但卷上字节不足/不符'
+                    '（卷长 %d，期望到 %d）——零字节改动，拒启交人；'
+                    '若缓存确属错记，可 watch_client.py repair --rebuild-term 重建缓存'
+                    % (vs.name, seq, size, pre + ln))
+            if fin == 'aborted':
                 # 终态说作废：只有「卷上这条字节完整且哈希相符」才推翻它（自愈并保留去重
-                # 记忆）；否则跳过、**不截**——pre 之后的字节可能属于后续条目，是否记账
-                # 由后续意图与卷长对账判定。
+                # 记忆）；否则跳过、**不截**——pre 之后的字节可能属于后续条目。
                 if complete:
                     sys.stderr.write('⚠ 终态账说意图 #%d 作废，但卷上字节完好：撤销该终态，'
                                      '按已提交处理\n' % seq)
@@ -1071,22 +1087,12 @@ class Writer(threading.Thread):
                             '（idem %s，偏移 %d，%d B，共差 %d B）——拒绝静默截断，拒启交人'
                             % (vs.name, seq, pre, int(other.get('seq') or 0),
                                str(other.get('idem'))[:12], opre, oln, size - pre))
-                    tail = os.pread(vs.fd, size - pre, pre)
-                    tfd = self._open_rw(vs)
-                    try:
-                        os.ftruncate(tfd, pre)
-                        os.fsync(tfd)
-                    finally:
-                        os.close(tfd)
-                    self.repair.append({
-                        't': 'R', 'vol': vs.name, 'at': _now_iso(),
-                        'from_size': size, 'to_size': pre,
-                        'tail_sha256': sha256_hex(tail), 'idem': idem,
+                    self.plans.setdefault(vs.name, []).append({
+                        'pre': pre, 'from_size': size, 'idem': idem,
+                        'tail_sha256': sha256_hex(os.pread(vs.fd, size - pre, pre)),
                     })
-                    sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
-                                     '（可自动修复；显式处理：watch_client.py repair）\n'
-                                     % (vs.name, size - pre))
-                self._finalize(vs, rec, 'aborted', '残片已截回 pre')
+                    size = pre                     # 后续意图按「将截到 pre」模拟
+                self._finalize(vs, rec, 'aborted', '残片待截回 pre')
                 continue
             if not complete:
                 raise WatchError(
@@ -1098,6 +1104,26 @@ class Writer(threading.Thread):
         # 可核对落点要包含「被作废尾意图的 pre」：残片截回后唯一意图已 aborted，
         # 若只看 receipts 会得到「未知」，反而把自己刚修好的卷判成异常拒启。
         self.vol_end[vs.name] = cursor
+        self.plan_end[vs.name] = size
+
+    def _apply_plans(self, vs):
+        """全部对账通过后才执行：截尾 + 留痕。Truncate only after all checks passed."""
+        for plan in self.plans.get(vs.name, []):
+            pre, frm = plan['pre'], plan['from_size']
+            tfd = self._open_rw(vs)
+            try:
+                os.ftruncate(tfd, pre)
+                os.fsync(tfd)
+            finally:
+                os.close(tfd)
+            self.repair.append({
+                't': 'R', 'vol': vs.name, 'at': _now_iso(),
+                'from_size': frm, 'to_size': pre,
+                'tail_sha256': plan['tail_sha256'], 'idem': plan['idem'],
+            })
+            sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
+                             '（可自动修复；显式处理：watch_client.py repair）\n'
+                             % (vs.name, frm - pre))
 
     def _verify_journal_anchors(self):
         """卷首锚点对账：账被清空/中段删改/末条被删 ⇒ 拒启；仅最后一条丢失且可证未落卷 ⇒ 放行。
@@ -1128,30 +1154,32 @@ class Writer(threading.Thread):
                         '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）——疑似外部改动，'
                         '需人工核对后再修（watch_client.py repair 只报不修）'
                         % (self.cfg['journal'], vs.name, k))
-                # 红一：链对得上不等于卷对得上。幸存意图能核到的最后落点必须等于卷长；
-                # 否则就是「删了一条完整意图行」，卷上有账记不到的已回执字节。
-                if end != vs.size:
+                # 红一：链对得上不等于卷对得上。幸存意图能核到的最后落点必须等于
+                # 「按待截清单模拟后的卷长」；否则就是「删了一条完整意图行」。
+                planned = self.plan_end.get(vs.name, vs.size)
+                if end != planned:
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',
-                        '账本 %s：卷 %s 账尾可核对落点 %s B，实际卷长 %d B——'
+                        '账本 %s：卷 %s 账尾可核对落点 %s B，恢复计划卷长 %d B（当前 %d B）——'
                         '疑似删掉一条完整意图行（卷上有账记不到的字节），同 idem 重投会重复；'
                         '需人工核对后再修：① 从备份恢复 %s；② 无备份则按卷尾条目重建该行意图'
                         '（pre_size/len/entry_sha256/digest_*）；③ 或把卷截回 %s B 并接受丢条目'
                         % (self.cfg['journal'], vs.name,
-                           '未知' if end is None else end, vs.size,
+                           '未知' if end is None else end, planned, vs.size,
                            self.cfg['journal'],
                            '未知' if end is None else end))
             elif (k == count_load + 1 and jsize > 0
                   and chain_load[-1] == prev):
                 # 末条账丢失：必须能证明「卷上没有它写的字节」才放行。
-                # 判据：卷大小 == 幸存账目能核对到的最后落点（max pre+len）。
-                # 判不出（该卷没有幸存意图）或卷更大（末条已落卷）⇒ 拒启。
+                # ★ 这里用**未截断**的实际卷长：若先截再比，删掉受害者意图行后证据就没了。
+                # Use the *untruncated* size here: comparing after truncation would destroy
+                # the very evidence that the lost line had already landed.
                 if end is None or vs.size != end:
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',
                         '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（末条账丢失）；'
                         '卷大小 %d 与账尾 %s 不符，无法判定末条是否已落卷——'
-                        '疑似外部改动（卷上有未记账字节），需人工核对后再修'
+                        '零字节改动，拒启交人（未先截断）'
                         % (self.cfg['journal'], vs.name, k, count_load,
                            vs.size, '未知' if end is None else end))
                 sys.stderr.write(

@@ -1195,6 +1195,74 @@ def test_terminal_open_error_code():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_truncate_after_reconcile():
+    """红：先截断、后对账。删受害者意图行 + 删终态缓存与锚 ⇒ 覆盖检查失明；
+    修后必须先对账、后截断：拒启且卷一字不变（修前会 boot=OK 并把已回执的 C 截掉）。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'base')
+        s0 = os.path.getsize(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _append_fake_intent(cfg, {
+            't': 'I', 'vol': 'yj', 'idem': 'p' * 32, 'no': 902, 'line': 1,
+            'line_sha256': '0' * 64, 'pre_size': s0, 'entry_sha256': '0' * 64,
+            'len': 200, 'digest_after': '0' * 64, 'digest_prev': '0' * 64,
+            'body_bytes': 10, 'body_sha256': sha256_hex('p'), 'at': '2026-01-01T00:00:00'})
+        _boot_stats(tmp, cfg_path, vol)                 # P 作废 + F + 锚
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'C', '皮特', 'C-short')   # 落在 s0，比 P 的 200 短
+        s1 = os.path.getsize(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        # 复合篡改：删主账里受害者（C）的意图行 + 删终态缓存与锚 ⇒ 覆盖检查看不到 C
+        _write_lines(cfg['journal'], _lines(cfg['journal'])[:-1])
+        for pth in (_terminal_path(cfg), _terminal_anchor_path(cfg)):
+            if os.path.exists(pth):
+                os.remove(pth)
+        before = open(vol, 'rb').read()
+        rc, out = _boot_expect_fail(cfg_path)
+        after = open(vol, 'rb').read()
+        print('READ ORDER rc=%d size=%d->%d same=%s whole=%s'
+              % (rc, s1, len(after), after == before, out.strip()[-90:]))
+        check('复合篡改 ⇒ 拒启（不得先截后报）', rc == 2, out.strip()[-160:])
+        check('卷一字未变（含已回执条 C-short）', after == before, (s1, len(after)))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_terminal_committed_conflict_no_truncation():
+    """同源黄：F 说 committed、卷上字节已不足/不符 ⇒ 修后零字节改动拒启（修前会先截再报）。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r = append(ns, 'yj', '报', 'A', '皮特', 'body-A')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        _boot_stats(tmp, cfg_path, vol)                  # 生成 F(committed)+锚
+        cut = int(r['entry_bytes']) // 2                 # 只留半条：F 仍说 committed
+        half = int(r['vol_size']) - int(r['entry_bytes']) + cut
+        with open(vol, 'r+b') as f:
+            f.truncate(half)
+        before = open(vol, 'rb').read()
+        rc, out = _boot_expect_fail(cfg_path)
+        after = open(vol, 'rb').read()
+        print('READ FINCONFLICT rc=%d size=%d->%d same=%s code=%s'
+              % (rc, half, len(after), after == before,
+                 'E_LEDGER_INTEGRITY' if 'E_LEDGER_INTEGRITY' in out else '?'))
+        check('committed 与卷字节冲突 ⇒ 拒启', rc == 2 and 'E_LEDGER_INTEGRITY' in out,
+              out.strip()[-200:])
+        check('冲突拒启不截卷（零字节改动）', after == before, (half, len(after)))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1398,6 +1466,8 @@ def main():
     test_terminal_last_line_lost_refused()
     test_terminal_anchor_green()
     test_terminal_open_error_code()
+    test_truncate_after_reconcile()
+    test_terminal_committed_conflict_no_truncation()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
