@@ -1163,6 +1163,32 @@ def test_terminal_anchor_green():
     check('恢复不丢已回执条', all(v[2] == 1 for v in out.values()), out)
 
 
+def test_terminal_open_error_code():
+    """终态账打开阶段失败（EACCES）：E_JOURNAL_WRITE，文案不泄路径。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'open-base')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close(); p = None
+        tp = _terminal_path(cfg)
+        os.chmod(tp, 0)
+        rc, out = _boot_expect_fail(cfg_path)
+        print('READ TERMOPEN rc=%d code=%s leak=%s'
+              % (rc, 'E_JOURNAL_WRITE' in out, tp in out or tmp in out))
+        check('打开失败码为 E_JOURNAL_WRITE', rc == 2 and 'E_JOURNAL_WRITE' in out,
+              out.strip()[-160:])
+        check('文案不泄路径', tp not in out and tmp not in out)
+    finally:
+        try:
+            os.chmod(_terminal_path(cfg), 0o600)
+        except OSError:
+            pass
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1365,6 +1391,7 @@ def main():
     test_repair_legacyf_guard_and_idempotent()
     test_terminal_last_line_lost_refused()
     test_terminal_anchor_green()
+    test_terminal_open_error_code()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

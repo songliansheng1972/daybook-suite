@@ -533,8 +533,14 @@ class Writer(threading.Thread):
         if any(v.numbered for v in self.volumes.values()) and self.gate is None:
             raise WatchError('E_GATE_REQUIRED', '号卷必须配置 gate_module（G3）')
         self.journal = Journal(cfg['journal'])
-        self.terminal = TerminalJournal(cfg['terminal'])
-        self.terminal_anchor = Journal(cfg['terminal_anchor'])
+        try:
+            self.terminal = TerminalJournal(cfg['terminal'])
+            self.terminal_anchor = Journal(cfg['terminal_anchor'])
+        except OSError as exc:
+            raise WatchError(
+                'E_JOURNAL_WRITE',
+                '终态账打开失败（%s）：本次未落条，可用原 idem 重试'
+                % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
         self.repair = Journal(cfg['repair_journal'])
         intents, ticket_recs, aborted = self._load_journal()
         by_seq = {int(r.get('seq') or 0): r
