@@ -761,6 +761,143 @@ def test_attachment_missing_dir():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _lines(path):
+    with open(path, 'rb') as f:
+        return [ln for ln in f.read().split(b'\n') if ln]
+
+
+def _write_lines(path, lines):
+    with open(path, 'wb') as f:
+        f.write(b''.join(ln + b'\n' for ln in lines))
+
+
+def _terminal_path(cfg):
+    return os.path.join(os.path.dirname(cfg['volumes']['yj']['path']),
+                        '.值守端.终态账.jsonl')
+
+
+def test_tail_loss_repeatable():
+    """红二：尾丢放行后 F 不得占意图行号。尾丢→boot1/2/3 全 OK，主账行数不变。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A')
+        r2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        j = cfg['journal']
+        jl = _lines(j)
+        _write_lines(j, jl[:-1])                 # 删最后一条完整意图行
+        with open(vol, 'r+b') as f:              # 卷回退到第一条结束（末条确未落卷）
+            f.truncate(r1['vol_size'])
+        boots, sizes, jn = [], [], []
+        for _ in range(3):
+            p, log = start_daemon(tmp, cfg_path)
+            p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+            boots.append('OK')
+            sizes.append(os.path.getsize(vol))
+            jn.append(len(_lines(j)))
+        p, log = start_daemon(tmp, cfg_path)
+        again = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem=r2['idem'])
+        dup = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem=r2['idem'])
+        text = open(vol, encoding='utf-8').read()
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        print('READ TAILLOSS boots=%s sizes=%s journal_lines=%s retry_ok=%s retry_dup=%s body=%d'
+              % (','.join(boots), sizes, jn, again.get('ok'), dup.get('dup'),
+                 text.count('body-B')))
+        check('尾丢后三次重启都 boot=OK', boots == ['OK', 'OK', 'OK'], boots)
+        check('三次重启不改卷长', sizes == [r1['vol_size']] * 3, sizes)
+        check('主账行数不因 F 增长', jn == [len(jl) - 1] * 3, jn)
+        check('同 idem 重投只落一条', text.count('body-B') == 1, text.count('body-B'))
+        check('重投后回执 dup=true', again.get('ok') and dup.get('dup') is True)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_forged_abort_not_masking():
+    """黄：伪造 F(aborted) 指向已回执意图不得抹掉去重记忆；也不连坐后续条目。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A', idem='a' * 32)
+        r2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem='b' * 32)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        jl = _lines(cfg['journal'])
+        forge = {'t': 'F', 'vol': 'yj', 'idem': r1['idem'], 'seq': 1,
+                 'intent_sha': sha256_hex(jl[0]), 'state': 'aborted',
+                 '_prev': '', 'at': '2026-01-01T00:00:00', 'why': 'forged'}
+        with open(_terminal_path(cfg), 'ab') as f:
+            f.write(json.dumps(forge, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n')
+        p, log = start_daemon(tmp, cfg_path)
+        d1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A', idem=r1['idem'])
+        d2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem=r2['idem'])
+        text = open(vol, encoding='utf-8').read()
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        warn = '撤销该终态' in open(os.path.join(tmp, 'daemon.log'),
+                                   encoding='utf-8', errors='replace').read()
+        print('READ FORGEDABORT boot=OK dup1=%s dup2=%s A=%d B=%d warn=%s'
+              % (d1.get('dup'), d2.get('dup'), text.count('body-A'),
+                 text.count('body-B'), warn))
+        check('伪造 F(aborted) 不导致拒启', True)
+        check('已回执首条仍 dup、不重复', d1.get('dup') is True and text.count('body-A') == 1)
+        check('后续条目不被连坐、仍 dup', d2.get('dup') is True and text.count('body-B') == 1)
+        check('启动时明确告警撤销错误终态', warn)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair_legacy_f():
+    """repair：旧版写进幂等账的 F 行可迁出（备份 + 重排链 + 修正锚点），修后 boot=ok。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A')
+        r2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        jl = _lines(cfg['journal'])
+        forge = {'t': 'F', 'vol': 'yj', 'idem': r1['idem'], 'seq': 1,
+                 'state': 'committed', '_prev': sha256_hex(jl[0]),
+                 'at': '2026-01-01T00:00:00', 'why': 'legacy'}
+        _write_lines(cfg['journal'], [jl[0],
+                                      json.dumps(forge, ensure_ascii=False,
+                                                 sort_keys=True).encode('utf-8')])
+        with open(vol, 'r+b') as f:
+            f.truncate(r1['vol_size'])       # 末条确未落卷（复刻尾丢后的旧状态）
+        r = subprocess.run([sys.executable, '-B', os.path.join(HERE, 'watch_client.py'),
+                            'repair', '--config', cfg_path],
+                           capture_output=True, text=True)
+        rep = json.loads(r.stdout.strip().splitlines()[-1])
+        moved = (rep.get('journal') or {}).get('legacy_f_moved')
+        baks = [n for n in os.listdir(os.path.dirname(cfg['journal']))
+                if '.legacyF' in n]
+        jl_after = len(_lines(cfg['journal']))
+        p, log = start_daemon(tmp, cfg_path)
+        again = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem=r2['idem'])
+        text = open(vol, encoding='utf-8').read()
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        print('READ REPAIR-LEGACYF rc=%d moved=%s lines=%d baks=%d boot=OK retry_ok=%s A=%d B=%d'
+              % (r.returncode, moved, jl_after, len(baks),
+                 again.get('ok'), text.count('body-A'), text.count('body-B')))
+        check('旧 F 已迁出', r.returncode == 0 and moved == 1 and rep.get('boot') == 'ok',
+              (r.returncode, moved, rep.get('boot')))
+        check('迁移前有备份', len(baks) == 1, baks)
+        check('修后主账只剩意图行', jl_after == 1, jl_after)
+        check('修后同 idem 只落一条', again.get('ok') and text.count('body-B') == 1)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -954,6 +1091,9 @@ def main():
     test_recovery_finalize_chain()
     test_attachment_mkdir_fsync()
     test_attachment_missing_dir()
+    test_tail_loss_repeatable()
+    test_forged_abort_not_masking()
+    test_repair_legacy_f()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

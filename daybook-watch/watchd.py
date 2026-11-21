@@ -82,6 +82,7 @@ def load_config(path):
         cfg['gate_module'] = os.path.abspath(os.path.expanduser(cfg['gate_module']))
     first_dir = os.path.dirname(next(iter(vols.values()))['path'])
     cfg.setdefault('journal', os.path.join(first_dir, '.值守端.幂等账.jsonl'))
+    cfg.setdefault('terminal', os.path.join(first_dir, '.值守端.终态账.jsonl'))
     cfg.setdefault('repair_journal', os.path.join(first_dir, '.值守端.修复账.jsonl'))
     return cfg
 
@@ -118,6 +119,24 @@ class Journal:
             os.close(self.fd)
         except OSError:
             pass
+
+
+class TerminalJournal(Journal):
+    """终态账：F 记录独立成账，**不占幂等账的行号空间**。
+    Terminal ledger: F records live in their own append-only file, so the intent journal's
+    line space never shifts (an F can never take the slot an anchor points at).
+    ★ 每行带 `_prev` 链；每条 F 用 `seq` + `intent_sha` 与意图行绑定，读时双验。"""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.head = ''
+
+    def append_f(self, rec):
+        rec = dict(rec)
+        rec['_prev'] = self.head
+        raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        self.append_raw(raw)
+        self.head = sha256_hex(raw)
 
 
 def _fsync_dir(path):
@@ -193,6 +212,69 @@ class Volume:
 
 
 # ── 离线修复（watch_client.py repair）────────────────────────────────
+def _migrate_legacy_f(cfg, jp, lines, recs, stamp, before_b, before_n):
+    """把旧版写进幂等账的 `t='F'` 行迁出，并重排 `_prev` 链、追加修正后的卷首锚点。
+    F 只是终态记忆，可从意图 + 卷上字节重算，故「删掉 F 行」是可判定的安全修复。
+    Drop legacy F rows from the intent journal (they stole intent line slots), re-chain what
+    remains, then append corrected header anchors. F states are recomputed during recovery."""
+    if any('_prev' in rec for rec in recs):
+        kept, prev = [], ''
+        for raw, rec in zip(lines, recs):
+            if rec.get('t') == 'F':
+                continue
+            rec = dict(rec)
+            rec['_prev'] = prev
+            raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+            kept.append(raw)
+            prev = sha256_hex(raw)
+    else:
+        kept = [raw for raw, rec in zip(lines, recs) if rec.get('t') != 'F']
+    data_new = b''.join(r + b'\n' for r in kept)
+    bak = '%s.bak.%s.legacyF' % (jp, stamp)
+    shutil.copyfile(jp, bak)
+    _fsync_dir(os.path.dirname(jp) or '.')
+    tmp = '%s.tmp.%s' % (jp, stamp)
+    with open(tmp, 'wb') as f:
+        f.write(data_new)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, jp)
+    _fsync_dir(os.path.dirname(jp) or '.')
+    head = sha256_hex(kept[-1]) if kept else ''
+    prev = sha256_hex(kept[-2]) if len(kept) >= 2 else ''
+    for spec in cfg['volumes'].values():
+        vsdir = os.path.dirname(spec['path'])
+        hp = os.path.join(vsdir, '.%s.卷首头.jsonl' % os.path.basename(spec['path']))
+        if not os.path.exists(hp):
+            continue
+        last = None
+        with open(hp, 'rb') as f:
+            for raw in f.read().split(b'\n'):
+                if not raw.strip():
+                    continue
+                try:
+                    last = json.loads(raw)
+                except ValueError:
+                    continue
+        if not last or 'idem_count' not in last:
+            continue
+        last = dict(last)
+        last.update({'idem_count': len(kept), 'idem_head': head, 'idem_prev': prev,
+                     'at': _now_iso(),
+                     'note': 'repair: legacy t=F moved out of intent journal'})
+        raw = json.dumps(last, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        fd = os.open(hp, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, raw + b'\n')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(vsdir)
+    return {'before_bytes': before_b, 'after_bytes': len(data_new),
+            'before_lines': before_n, 'after_lines': len(kept),
+            'legacy_f_moved': len(lines) - len(kept), 'backup': bak}
+
+
 def repair_config(path):
     """只做可判定的安全修复；判不出一律不修、只报。返回报告，由客户端打印 JSON。
     Only provably safe repairs; anything undecidable is reported, never touched.
@@ -267,6 +349,12 @@ def repair_config(path):
             if bad:
                 report['unrepairable'].append(
                     '账本 %s 第 %d 行：%s——疑似外部改动，需人工核对后再修' % (jp, bad[0], bad[1]))
+            elif any(json.loads(r).get('t') == 'F' for r in lines):
+                # 1b) 旧版把 t='F' 终态写进幂等账，占了意图的行号空间（锚点必错位）。
+                #     其余行已严格过链校验 ⇒ 把 F 行迁出并重排 _prev，属可判定的安全修复。
+                report['journal'] = _migrate_legacy_f(
+                    cfg, jp, lines, [json.loads(r) for r in lines], stamp,
+                    before_b, before_n)
             elif report['journal'] is None:
                 report['journal'] = {'before_bytes': before_b, 'after_bytes': len(data),
                                      'before_lines': before_n,
@@ -343,6 +431,8 @@ class Writer(threading.Thread):
         self.idem_sha = {}
         self.gate = None
         self.journal = None
+        self.terminal = None
+        self.finalized = {}
         self.journal_count = 0
         self.journal_head = ''
         self.journal_chain = ['']
@@ -421,14 +511,18 @@ class Writer(threading.Thread):
         if any(v.numbered for v in self.volumes.values()) and self.gate is None:
             raise WatchError('E_GATE_REQUIRED', '号卷必须配置 gate_module（G3）')
         self.journal = Journal(cfg['journal'])
+        self.terminal = TerminalJournal(cfg['terminal'])
         self.repair = Journal(cfg['repair_journal'])
-        intents, ticket_recs, aborted, finalized = self._load_journal()
+        intents, ticket_recs, aborted = self._load_journal()
+        by_seq = {int(r.get('seq') or 0): r
+                  for rows in intents.values() for r in rows}
+        self._load_terminal(by_seq)
         for vs in self.volumes.values():
             vs.rel = vs.root.rel_of(vs.path, 'watchd')
             self._ensure_file(vs)
             self._ensure_legacy_head(vs)
             self._scan(vs)
-            self._recover(vs, intents.get(vs.name, []), aborted, finalized)
+            self._recover(vs, intents.get(vs.name, []), aborted)
             self._scan(vs)
             self._load_header(vs)
         self._verify_journal_anchors()
@@ -476,17 +570,17 @@ class Writer(threading.Thread):
         return rec, sha256_hex(raw), chained
 
     @staticmethod
-    def _journal_index(intents, tickets, aborted, finalized, rec, seq):
+    def _journal_index(intents, tickets, aborted, rec, seq):
         t = rec.get('t')
         if t == 'I':
-            rec['seq'] = seq                 # 意图的账内行号：F 记录据此标记「已决」
+            rec['seq'] = seq                 # 意图的账内行号：终态账据此绑定
             intents.setdefault(rec.get('vol'), []).append(rec)
         elif t == 'A':
             aborted.add((rec.get('vol'), rec.get('idem')))
-        elif t == 'F':
-            finalized[int(rec.get('seq') or 0)] = rec.get('state') or 'aborted'
         elif t in ('T', 'U', 'B'):
             tickets.setdefault(rec.get('vol'), []).append(rec)
+        # 旧版 `t='F'` 行：不再解释为终态（终态已独立成账），但仍占原行号；
+        # 由 repair 迁出，见 repair_config。
 
     def _load_journal(self):
         """读幂等账：只允许「末行无换行」这一种残缺；其余任何解析/链式失败 ⇒ 拒启。
@@ -496,7 +590,6 @@ class Writer(threading.Thread):
           Cost: ~90 B/line, and old-format rows in the middle are rejected; load stays O(n).
         ★ 读也走已打开的账 fd（pread），不按路径重开：根被换走时读的仍是同一 inode。"""
         intents, tickets, aborted = {}, {}, set()
-        finalized = {}
         path = self.cfg['journal']
         fd = self.journal.fd
         try:
@@ -509,7 +602,7 @@ class Writer(threading.Thread):
             self.journal_count, self.journal_head, self.journal_chain = 0, '', ['']
             self.journal_count_load, self.journal_chain_load = 0, ['']
             self.journal_size_load = 0
-            return intents, tickets, aborted, finalized
+            return intents, tickets, aborted
         raw_lines = data.split(b'\n')
         tail = b'' if data.endswith(b'\n') else raw_lines.pop()
         if not tail:
@@ -521,7 +614,7 @@ class Writer(threading.Thread):
                 path, idx, raw, prev_hash, chained)
             chain.append(prev_hash)
             valid_end += len(raw) + 1
-            self._journal_index(intents, tickets, aborted, finalized, rec, idx)
+            self._journal_index(intents, tickets, aborted, rec, idx)
         if tail:
             lineno = len(raw_lines) + 1
             try:
@@ -531,17 +624,17 @@ class Writer(threading.Thread):
                 self._truncate_journal(valid_end, lineno, str(exc))
             else:
                 chain.append(nxt_hash)
-                self._journal_index(intents, tickets, aborted, finalized, rec, lineno)
+                self._journal_index(intents, tickets, aborted, rec, lineno)
                 os.write(fd, b'\n')
                 os.fsync(fd)
                 sys.stderr.write('⚠ 幂等账末行缺换行，已补齐：%s 第 %d 行\n'
                                  % (path, lineno))
         self.journal_count, self.journal_head = len(chain) - 1, chain[-1]
         self.journal_chain = chain
-        # 锚点是「卷首头写下时」的账形：恢复期间追加的 F 记录不能参与比对。
+        # 锚点是「卷首头写下时」的账形；恢复期不再往主账追加任何记录，快照与实时一致。
         self.journal_count_load, self.journal_chain_load = len(chain) - 1, list(chain)
         self.journal_size_load = os.fstat(fd).st_size
-        return intents, tickets, aborted, finalized
+        return intents, tickets, aborted
 
     def _truncate_journal(self, end, lineno, why):
         size = os.fstat(self.journal.fd).st_size
@@ -560,6 +653,90 @@ class Writer(threading.Thread):
         self.journal_head = sha256_hex(raw)
         self.journal_count += 1
         self.journal_chain.append(self.journal_head)
+
+    # ---- 终态账 ----
+    def _load_terminal(self, by_seq):
+        """读终态账：`_prev` 链逐行校验；每条 F 必须 `seq`+`intent_sha` 与意图行双验。
+        末行无换行残片可截（丢一条 F 只会让恢复重算）；其余失败 ⇒ 拒启。
+        Terminal ledger: verify the `_prev` chain and bind every F to its intent by
+        `seq` + `intent_sha`. A trailing fragment may be dropped; anything else refuses."""
+        self.finalized = {}
+        path = self.cfg['terminal']
+        fd = self.terminal.fd
+        size = os.fstat(fd).st_size
+        data = os.pread(fd, size, 0) if size else b''
+        if not data:
+            self.terminal.head = ''
+            return
+        raw_lines = data.split(b'\n')
+        tail = b'' if data.endswith(b'\n') else raw_lines.pop()
+        if raw_lines and raw_lines[-1] == b'':
+            raw_lines.pop()
+        prev, valid_end = '', 0
+        for idx, raw in enumerate(raw_lines, 1):
+            rec = self._take_terminal(path, idx, raw, prev)
+            prev = sha256_hex(raw)
+            valid_end += len(raw) + 1
+            self._bind_terminal(rec, by_seq, path, idx)
+        if tail:
+            lineno = len(raw_lines) + 1
+            try:
+                rec = self._take_terminal(path, lineno, tail, prev)
+            except WatchError:
+                os.ftruncate(fd, valid_end)
+                os.fsync(fd)
+                sys.stderr.write('⚠ 终态账末行残缺，已截回 %d B（终态可重算，不影响已回执字节）\n'
+                                 % valid_end)
+            else:
+                prev = sha256_hex(tail)
+                self._bind_terminal(rec, by_seq, path, lineno)
+                os.write(fd, b'\n')
+                os.fsync(fd)
+        self.terminal.head = prev
+
+    def _take_terminal(self, path, idx, raw, prev):
+        try:
+            rec = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账 %s 第 %d 行：JSON 解析失败（%s）——疑似外部改动，需人工核对后再修'
+                % (path, idx, exc)) from None
+        if not isinstance(rec, dict) or rec.get('t') != 'F':
+            raise WatchError('E_JOURNAL_CORRUPT',
+                             '终态账 %s 第 %d 行：不是 F 记录——疑似外部改动，需人工核对后再修'
+                             % (path, idx))
+        if (rec.get('_prev') or '') != prev:
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账 %s 第 %d 行：链头不符（期望 %s，实得 %s）——疑似外部改动，'
+                '需人工核对后再修'
+                % (path, idx, prev[:12] or '<genesis>',
+                   str(rec.get('_prev'))[:12]))
+        return rec
+
+    def _bind_terminal(self, rec, by_seq, path, idx):
+        seq = int(rec.get('seq') or 0)
+        if seq < 1 or seq >= len(self.journal_chain):
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账 %s 第 %d 行：seq=%d 超出幂等账行数 %d——疑似账被截短或终态账被伪造，'
+                '需人工核对后再修（watch_client.py repair 只报不修）'
+                % (path, idx, seq, len(self.journal_chain) - 1))
+        if self.journal_chain[seq] != (rec.get('intent_sha') or ''):
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账 %s 第 %d 行：intent_sha 与幂等账第 %d 行不符——疑似外部改动，'
+                '需人工核对后再修（watch_client.py repair 只报不修）'
+                % (path, idx, seq))
+        irec = by_seq.get(seq)
+        if not irec or irec.get('idem') != rec.get('idem'):
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账 %s 第 %d 行：idem 与幂等账第 %d 行不符——疑似外部改动，'
+                '需人工核对后再修（watch_client.py repair 只报不修）'
+                % (path, idx, seq))
+        self.finalized[seq] = rec.get('state') or 'aborted'
 
     def _ensure_file(self, vs):
         """建卷并握住持久只读 fd：扫描/恢复/读尾/自检都走这个句柄，不按路径重开。
@@ -670,32 +847,60 @@ class Writer(threading.Thread):
                               'at': _now_iso(), 'why': str(why)[:200]})
 
     def _finalize(self, vs, rec, state, why):
-        """给一条被处理的意图写终态（append-only + fsync），后续重启不再拿卷长去猜。
-        Write a terminal state for a processed intent so later restarts never guess again."""
-        self._journal_append({
+        """给一条被处理的意图写终态（**独立终态账**，append-only + fsync）。
+        F 记录不再写进幂等账，故永不占据意图的行号空间；`seq` + `intent_sha` 双验绑定到
+        具体那一行意图，伪造/错位会在载入时被识破。
+        Terminal states go to their own ledger so F records can never take an intent's line
+        slot; `seq` + `intent_sha` bind each record to one exact intent line."""
+        seq = int(rec.get('seq') or 0)
+        cur = self.finalized.get(seq)
+        if cur == state:
+            return
+        if cur == 'committed' and state == 'aborted':
+            raise WatchError(
+                'E_LEDGER_INTEGRITY',
+                '意图 #%d 已记 committed，拒绝再标作废（不允许撤销已回执条目的去重记忆）' % seq)
+        if not (0 < seq < len(self.journal_chain)):
+            raise WatchError('E_LEDGER_INTEGRITY',
+                             '意图 #%d 缺账内行号，无法写终态' % seq)
+        self.terminal.append_f({
             't': 'F', 'vol': vs.name, 'idem': rec.get('idem'),
-            'seq': int(rec.get('seq') or 0), 'state': state,
-            'at': _now_iso(), 'why': str(why)[:120],
+            'seq': seq, 'intent_sha': self.journal_chain[seq],
+            'state': state, 'at': _now_iso(), 'why': str(why)[:120],
         })
+        self.finalized[seq] = state
 
-    def _recover(self, vs, intents, aborted, finalized):
+    def _commit_receipt(self, vs, rec):
+        """按意图证据重建回执并记 committed 终态。Rebuild the receipt from intent evidence."""
+        pre, ln = int(rec['pre_size']), int(rec['len'])
+        self.receipts[(vs.name, rec['idem'])] = {
+            'ok': True, 'v': PROTO_V, 'idem': rec['idem'], 'volume': vs.name,
+            'no': rec.get('no'), 'line': rec.get('line'),
+            'line_sha256': rec.get('line_sha256'),
+            'entry_sha256': rec['entry_sha256'], 'entry_bytes': ln,
+            'body_bytes': rec.get('body_bytes'),
+            'body_sha256': rec.get('body_sha256'),
+            'attachment': rec.get('attachment'),
+            'vol_size': pre + ln,
+            'vol_digest': 'sha256:' + rec['digest_after'],
+            'vol_digest_prev': 'sha256:' + rec['digest_prev'],
+            'fsync': True, 'dup': False,
+            'committed_at': rec.get('at'),
+        }
+        self.idem_sha[(vs.name, rec['idem'])] = rec.get('body_sha256')
+        if rec.get('ticket'):
+            t = vs.tickets.get(int(rec['ticket']))
+            if t:
+                t['state'] = 'used'
+        self._finalize(vs, rec, 'committed', '哈希相符，回执已补')
+
+    def _recover(self, vs, intents, aborted):
         cursor = None
         for rec in intents:
             seq = int(rec.get('seq') or 0)
             pre, ln = int(rec['pre_size']), int(rec['len'])
-            if (vs.name, rec.get('idem')) in aborted:
-                continue
-            # 已决的「未写/残片」意图：直接跳过，绝不再拿卷长去截后来已回执的字节。
-            # Already-finalized aborted intents are skipped: never truncate newer acked bytes.
-            if finalized.get(seq) == 'aborted':
-                if cursor is None:
-                    cursor = pre
-                continue
-            if cursor is None:
-                cursor = pre
-            # 只处理与已确认前缀相接的意图；更早的废弃意图不参与判定
-            if pre != cursor:
-                self._finalize(vs, rec, 'aborted', '前序未落/不连续')
+            idem = rec.get('idem')
+            if (vs.name, idem) in aborted:
                 continue
             size = os.fstat(vs.fd).st_size
             if size < pre:
@@ -704,9 +909,38 @@ class Writer(threading.Thread):
                     'E_LEDGER_INTEGRITY',
                     '恢复：%s 卷长 %d 短于已确认前缀 %d——疑似回执后被删，拒启交人'
                     % (vs.name, size, pre))
+            complete = (size >= pre + ln
+                        and sha256_hex(os.pread(vs.fd, ln, pre)) == rec['entry_sha256'])
+            if self.finalized.get(seq) == 'aborted':
+                # 终态说作废：只有「卷上这条字节完整且哈希相符」才推翻它（自愈并保留去重
+                # 记忆）；否则跳过、**不截**——pre 之后的字节可能属于后续条目，是否记账
+                # 由后续意图与卷长对账判定。
+                if complete:
+                    sys.stderr.write('⚠ 终态账说意图 #%d 作废，但卷上字节完好：撤销该终态，'
+                                     '按已提交处理\n' % seq)
+                    self._commit_receipt(vs, rec)
+                    cursor = pre + ln if cursor is None else max(cursor, pre + ln)
+                elif cursor is None:
+                    cursor = pre
+                continue
+            if cursor is not None and pre != cursor:
+                # 不因前一条被判作废就连坐：只看卷上字节，判不出就拒启。
+                if pre > cursor:
+                    raise WatchError(
+                        'E_LEDGER_INTEGRITY',
+                        '恢复：%s 意图 #%d 与前序之间 %d B 未记账——判不出，拒启交人'
+                        % (vs.name, seq, pre - cursor))
+                if not complete:
+                    raise WatchError(
+                        'E_LEDGER_INTEGRITY',
+                        '恢复：%s 意图 #%d 与前序重叠且卷上字节不足/不符——拒启交人'
+                        % (vs.name, seq))
+                self._commit_receipt(vs, rec)      # 字节完整相符：保留去重记忆
+                continue
+            if cursor is None:
+                cursor = pre
             if size == pre:
-                if finalized.get(seq) != 'aborted':
-                    self._finalize(vs, rec, 'aborted', '未写（卷长 == pre）')
+                self._finalize(vs, rec, 'aborted', '未写（卷长 == pre）')
                 continue
             if size < pre + ln:
                 if size > pre:
@@ -720,40 +954,20 @@ class Writer(threading.Thread):
                     self.repair.append({
                         't': 'R', 'vol': vs.name, 'at': _now_iso(),
                         'from_size': size, 'to_size': pre,
-                        'tail_sha256': sha256_hex(tail), 'idem': rec.get('idem'),
+                        'tail_sha256': sha256_hex(tail), 'idem': idem,
                     })
                     sys.stderr.write('⚠ 恢复：%s 截去未 ack 残片 %d 字节'
                                      '（可自动修复；显式处理：watch_client.py repair）\n'
                                      % (vs.name, size - pre))
                 self._finalize(vs, rec, 'aborted', '残片已截回 pre')
                 continue
-            chunk = os.pread(vs.fd, ln, pre)
-            if sha256_hex(chunk) != rec['entry_sha256']:
+            if not complete:
                 raise WatchError(
                     'E_LEDGER_INTEGRITY',
-                    '恢复：%s 偏移 %d 处字节与意图不符' % (vs.name, pre))
+                    '恢复：%s 偏移 %d 处字节与意图不符（意图 #%d）——拒启交人'
+                    % (vs.name, pre, seq))
+            self._commit_receipt(vs, rec)
             cursor = pre + ln
-            self.receipts[(vs.name, rec['idem'])] = {
-                'ok': True, 'v': PROTO_V, 'idem': rec['idem'], 'volume': vs.name,
-                'no': rec.get('no'), 'line': rec.get('line'),
-                'line_sha256': rec.get('line_sha256'),
-                'entry_sha256': rec['entry_sha256'], 'entry_bytes': ln,
-                'body_bytes': rec.get('body_bytes'),
-                'body_sha256': rec.get('body_sha256'),
-                'attachment': rec.get('attachment'),
-                'vol_size': pre + ln,
-                'vol_digest': 'sha256:' + rec['digest_after'],
-                'vol_digest_prev': 'sha256:' + rec['digest_prev'],
-                'fsync': True, 'dup': False,
-                'committed_at': rec.get('at'),
-            }
-            self.idem_sha[(vs.name, rec['idem'])] = rec.get('body_sha256')
-            if rec.get('ticket'):
-                t = vs.tickets.get(int(rec['ticket']))
-                if t:
-                    t['state'] = 'used'
-            if finalized.get(seq) != 'committed':
-                self._finalize(vs, rec, 'committed', '哈希相符，回执已补')
 
     def _verify_journal_anchors(self):
         """卷首锚点对账：账被清空/中段删改 ⇒ 拒启；仅最后一条丢失 ⇒ 放行并告警。
@@ -1167,6 +1381,8 @@ class Writer(threading.Thread):
     def _shutdown(self):
         if self.journal:
             self.journal.close()
+        if self.terminal:
+            self.terminal.close()
         if self.repair:
             self.repair.close()
         for vs in self.volumes.values():
