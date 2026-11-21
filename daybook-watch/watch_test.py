@@ -944,6 +944,41 @@ def test_repair_legacy_f():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_truncated_only_intent_self_heal():
+    """普通崩溃只剩残片：截回后唯一意图已 aborted，启动不得被自己的锚点对账拒掉。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '唯一', '皮特', 'only-body')
+        s0 = os.path.getsize(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        with open(vol, 'r+b') as f:
+            f.truncate(s0 - 12)                 # 截去末 12 B，只留残片
+        pre = int(json.loads(_lines(cfg['journal'])[-1])['pre_size'])
+        s1, n1, b1 = _boot_stats(tmp, cfg_path, vol)
+        s2, n2, b2 = _boot_stats(tmp, cfg_path, vol)
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '加一', '皮特', 'add-1')
+        append(ns, 'yj', '报', '加二', '皮特', 'add-2')
+        s3, n3 = _vol_stats(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        s4, n4, b4 = _boot_stats(tmp, cfg_path, vol)
+        print('READ SELFHEAL s0=%d s=%d,%d,%d,%d entries=%d,%d,%d,%d boot=%s,%s,%s'
+              % (s0, s1, s2, s3, s4, n1, n2, n3, n4, b1, b2, b4))
+        check('残片截回后连启两次都 boot=OK', (b1, b2) == ('OK', 'OK'), (b1, b2))
+        check('截回后卷长回到 pre、条目归零', s1 == pre and n1 == 0, (s1, pre, n1))
+        check('两次启动不改卷', s1 == s2 and n1 == n2, (s1, s2))
+        check('加分两次后卷长/条数单调增', s3 > s2 and n3 == 2, (s3, n3))
+        check('再启仍 boot=OK 且不丢已回执条', b4 == 'OK' and s4 == s3 and n4 == n3,
+              (b4, s3, s4, n3, n4))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1141,6 +1176,7 @@ def main():
     test_deleted_intent_refused()
     test_forged_abort_not_masking()
     test_repair_legacy_f()
+    test_truncated_only_intent_self_heal()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

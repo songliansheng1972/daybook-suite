@@ -429,6 +429,7 @@ class Writer(threading.Thread):
         self.volumes = {}
         self.receipts = {}
         self.idem_sha = {}
+        self.vol_end = {}          # 恢复后每卷可核对的最后落点（含作废意图的 pre）
         self.gate = None
         self.journal = None
         self.terminal = None
@@ -968,6 +969,9 @@ class Writer(threading.Thread):
                     % (vs.name, pre, seq))
             self._commit_receipt(vs, rec)
             cursor = pre + ln
+        # 可核对落点要包含「被作废尾意图的 pre」：残片截回后唯一意图已 aborted，
+        # 若只看 receipts 会得到「未知」，反而把自己刚修好的卷判成异常拒启。
+        self.vol_end[vs.name] = cursor
 
     def _verify_journal_anchors(self):
         """卷首锚点对账：账被清空/中段删改/末条被删 ⇒ 拒启；仅最后一条丢失且可证未落卷 ⇒ 放行。
@@ -985,9 +989,12 @@ class Writer(threading.Thread):
             k = int(rec['idem_count'])
             head = rec.get('idem_head') or ''
             prev = rec.get('idem_prev') or ''
-            ends = [r['vol_size'] for (v, _), r in self.receipts.items()
-                    if v == vs.name]
-            end = max(ends) if ends else None
+            # 可核对落点：恢复算出的 cursor（含作废意图回退到的 pre）；缺省再退回回执上限。
+            end = self.vol_end.get(vs.name)
+            if end is None:
+                ends = [r['vol_size'] for (v, _), r in self.receipts.items()
+                        if v == vs.name]
+                end = max(ends) if ends else None
             if k <= count_load:
                 if chain_load[k] != head:
                     raise WatchError(
