@@ -970,12 +970,12 @@ class Writer(threading.Thread):
             cursor = pre + ln
 
     def _verify_journal_anchors(self):
-        """卷首锚点对账：账被清空/中段删改 ⇒ 拒启；仅最后一条丢失 ⇒ 放行并告警。
-        Header anchors vs journal: cleared/edit-in-middle ⇒ refuse; only the last record lost ⇒ warn.
-        ★ 必须对「载入时快照」比对：锚点是卷首头写下时的账形，恢复期追加的 F 记录不属于它。
-          Compare against the load-time snapshot: anchors describe the journal as it was when the
-          header was written; F records appended during recovery must not take part."""
-        jsize = getattr(self, 'journal_size_load', 0)       # 载入时账长（不含恢复期 F）
+        """卷首锚点对账：账被清空/中段删改/末条被删 ⇒ 拒启；仅最后一条丢失且可证未落卷 ⇒ 放行。
+        ★ 两个分支都必须对账卷长：只比链无法发现「删掉一条完整意图行」——账还自洽，
+          但卷上有账记不到的字节，同 idem 重投会落成两条。
+        Both branches reconcile the volume length: chain equality alone cannot detect a
+        deleted-but-complete intent line, which would silently drop dedup memory."""
+        jsize = getattr(self, 'journal_size_load', 0)
         count_load = getattr(self, 'journal_count_load', self.journal_count)
         chain_load = getattr(self, 'journal_chain_load', self.journal_chain)
         for vs in self.volumes.values():
@@ -985,6 +985,9 @@ class Writer(threading.Thread):
             k = int(rec['idem_count'])
             head = rec.get('idem_head') or ''
             prev = rec.get('idem_prev') or ''
+            ends = [r['vol_size'] for (v, _), r in self.receipts.items()
+                    if v == vs.name]
+            end = max(ends) if ends else None
             if k <= count_load:
                 if chain_load[k] != head:
                     raise WatchError(
@@ -992,14 +995,24 @@ class Writer(threading.Thread):
                         '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）——疑似外部改动，'
                         '需人工核对后再修（watch_client.py repair 只报不修）'
                         % (self.cfg['journal'], vs.name, k))
+                # 红一：链对得上不等于卷对得上。幸存意图能核到的最后落点必须等于卷长；
+                # 否则就是「删了一条完整意图行」，卷上有账记不到的已回执字节。
+                if end != vs.size:
+                    raise WatchError(
+                        'E_JOURNAL_CORRUPT',
+                        '账本 %s：卷 %s 账尾可核对落点 %s B，实际卷长 %d B——'
+                        '疑似删掉一条完整意图行（卷上有账记不到的字节），同 idem 重投会重复；'
+                        '需人工核对后再修：① 从备份恢复 %s；② 无备份则按卷尾条目重建该行意图'
+                        '（pre_size/len/entry_sha256/digest_*）；③ 或把卷截回 %s B 并接受丢条目'
+                        % (self.cfg['journal'], vs.name,
+                           '未知' if end is None else end, vs.size,
+                           self.cfg['journal'],
+                           '未知' if end is None else end))
             elif (k == count_load + 1 and jsize > 0
                   and chain_load[-1] == prev):
                 # 末条账丢失：必须能证明「卷上没有它写的字节」才放行。
                 # 判据：卷大小 == 幸存账目能核对到的最后落点（max pre+len）。
                 # 判不出（该卷没有幸存意图）或卷更大（末条已落卷）⇒ 拒启。
-                ends = [r['vol_size'] for (v, _), r in self.receipts.items()
-                        if v == vs.name]
-                end = max(ends) if ends else None
                 if end is None or vs.size != end:
                     raise WatchError(
                         'E_JOURNAL_CORRUPT',

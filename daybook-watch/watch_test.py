@@ -817,6 +817,41 @@ def test_tail_loss_repeatable():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_deleted_intent_refused():
+    """红一：头落后 1 且删掉最后一条完整意图行 ⇒ 卷长对账拒启，不许同 idem 重投成两条。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '甲', '皮特', 'body-A')
+        append(ns, 'yj', '报', '乙', '皮特', 'body-B')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        hp = os.path.join(os.path.dirname(vol), '.%s.卷首头.jsonl'
+                          % os.path.basename(vol))
+        _write_lines(hp, _lines(hp)[:-1])        # 头落后 1 条
+        _write_lines(cfg['journal'], _lines(cfg['journal'])[:-1])   # 删完整意图行
+        rc, out = _boot_expect_fail(cfg_path)
+        print('READ DELINTENT rc=%d refused=%s size=%d'
+              % (rc, 'E_JOURNAL_CORRUPT' in out, os.path.getsize(vol)))
+        check('删完整意图行 + 头落后 ⇒ 拒启', rc == 2 and 'E_JOURNAL_CORRUPT' in out, rc)
+        check('报文点明卷长与账尾落点不符',
+              '账尾可核对落点' in out and '卷长' in out, out.strip()[-220:])
+        rr = subprocess.run([sys.executable, '-B', os.path.join(HERE, 'watch_client.py'),
+                             'repair', '--config', cfg_path],
+                            capture_output=True, text=True)
+        blob = rr.stdout + rr.stderr
+        print('READ DELINTENT-REPAIR rc=%d manual=%s'
+              % (rr.returncode, '需人工核对' in blob and '重建' in blob))
+        check('repair 只报不修并给人工步骤',
+              rr.returncode == 6 and '需人工核对' in blob and '重建' in blob,
+              blob.strip()[-200:])
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_forged_abort_not_masking():
     """黄：伪造 F(aborted) 指向已回执意图不得抹掉去重记忆；也不连坐后续条目。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -1092,6 +1127,7 @@ def main():
     test_attachment_mkdir_fsync()
     test_attachment_missing_dir()
     test_tail_loss_repeatable()
+    test_deleted_intent_refused()
     test_forged_abort_not_masking()
     test_repair_legacy_f()
 
