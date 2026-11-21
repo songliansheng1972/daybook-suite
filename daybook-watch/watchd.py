@@ -100,11 +100,15 @@ class Journal:
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        # O_RDWR：读/截尾也走这个 fd（pread/ftruncate），不按路径重开。
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
 
     def append(self, rec):
-        data = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n'
-        os.write(self.fd, data)
+        raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        self.append_raw(raw)
+
+    def append_raw(self, raw):
+        os.write(self.fd, raw + b'\n')
         os.fsync(self.fd)
 
     def close(self):
@@ -191,6 +195,9 @@ class Writer(threading.Thread):
         self.idem_sha = {}
         self.gate = None
         self.journal = None
+        self.journal_count = 0
+        self.journal_head = ''
+        self.journal_chain = ['']
         self.repair = None
         self.extra_lock_fd = None
         self.max_body = int(cfg['max_body'])
@@ -272,6 +279,7 @@ class Writer(threading.Thread):
             self._recover(vs, intents.get(vs.name, []), aborted)
             self._scan(vs)
             self._load_header(vs)
+        self._verify_journal_anchors()
         for vs in self.volumes.values():
             for rec in ticket_recs.get(vs.name, []):
                 self._apply_ticket(vs, rec)
@@ -282,28 +290,109 @@ class Writer(threading.Thread):
             vs.last_no = max(vs.max_no, max([int(n) for n in vs.tickets] or [0]),
                              vs.last_no)
 
-    def _load_journal(self):
-        intents, tickets, aborted = {}, {}, set()
+    def _journal_take(self, path, idx, raw, prev_hash, chained):
+        """解析一行并校验链；返回 (记录, 本行链头, 是否链式)。坏行即 E_JOURNAL_CORRUPT。
+        Parse one line and verify the chain; returns (record, line hash, chained)."""
+        if not raw.strip():
+            raise WatchError('E_JOURNAL_CORRUPT',
+                             '账本 %s 第 %d 行：空行' % (path, idx))
         try:
-            with open(self.cfg['journal'], encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    t = rec.get('t')
-                    if t == 'I':
-                        intents.setdefault(rec['vol'], []).append(rec)
-                    elif t == 'A':
-                        aborted.add((rec['vol'], rec.get('idem')))
-                    elif t in ('T', 'U', 'B'):
-                        tickets.setdefault(rec['vol'], []).append(rec)
-        except FileNotFoundError:
-            pass
+            rec = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '账本 %s 第 %d 行：JSON 解析失败（%s）' % (path, idx, exc.msg)) from None
+        if not isinstance(rec, dict):
+            raise WatchError('E_JOURNAL_CORRUPT',
+                             '账本 %s 第 %d 行：不是 JSON 对象' % (path, idx))
+        if '_prev' in rec:
+            if rec['_prev'] != prev_hash:
+                raise WatchError(
+                    'E_JOURNAL_CORRUPT',
+                    '账本 %s 第 %d 行：链头不符（期望 %s，实得 %s）'
+                    % (path, idx, prev_hash[:12] or '<genesis>',
+                       str(rec['_prev'])[:12]))
+            chained = True
+        elif chained:
+            raise WatchError('E_JOURNAL_CORRUPT',
+                             '账本 %s 第 %d 行：旧格式记录出现在链式记录之后'
+                             % (path, idx))
+        return rec, sha256_hex(raw), chained
+
+    @staticmethod
+    def _journal_index(intents, tickets, aborted, rec):
+        t = rec.get('t')
+        if t == 'I':
+            intents.setdefault(rec.get('vol'), []).append(rec)
+        elif t == 'A':
+            aborted.add((rec.get('vol'), rec.get('idem')))
+        elif t in ('T', 'U', 'B'):
+            tickets.setdefault(rec.get('vol'), []).append(rec)
+
+    def _load_journal(self):
+        """读幂等账：只允许「末行无换行」这一种残缺；其余任何解析/链式失败 ⇒ 拒启。
+        Journal load: only a final fragment without a trailing newline may be dropped; any
+        other parse/chain failure refuses startup with E_JOURNAL_CORRUPT.
+        ★ 链式校验：每行记 `_prev` = 前一行原文 sha256（首行为空串），中段删改/重排必露。
+          Cost: ~90 B/line, and old-format rows in the middle are rejected; load stays O(n).
+        ★ 读也走已打开的账 fd（pread），不按路径重开：根被换走时读的仍是同一 inode。"""
+        intents, tickets, aborted = {}, {}, set()
+        path = self.cfg['journal']
+        fd = self.journal.fd
+        try:
+            size = os.fstat(fd).st_size
+        except OSError:
+            size = 0
+        data = os.pread(fd, size, 0) if size else b''
+        self.journal_count, self.journal_head, self.journal_chain = 0, '', ['']
+        if not data:
+            return intents, tickets, aborted
+        raw_lines = data.split(b'\n')
+        tail = b'' if data.endswith(b'\n') else raw_lines.pop()
+        if not tail:
+            raw_lines.pop()                      # split 的末段是空串
+        chain, prev_hash, chained = [''], '', False
+        valid_end = 0
+        for idx, raw in enumerate(raw_lines, 1):
+            rec, prev_hash, chained = self._journal_take(
+                path, idx, raw, prev_hash, chained)
+            chain.append(prev_hash)
+            valid_end += len(raw) + 1
+            self._journal_index(intents, tickets, aborted, rec)
+        if tail:
+            lineno = len(raw_lines) + 1
+            try:
+                rec, nxt_hash, nxt_chained = self._journal_take(
+                    path, lineno, tail, prev_hash, chained)
+            except WatchError as exc:
+                self._truncate_journal(valid_end, lineno, str(exc))
+            else:
+                chain.append(nxt_hash)
+                self._journal_index(intents, tickets, aborted, rec)
+                os.write(fd, b'\n')
+                os.fsync(fd)
+                sys.stderr.write('⚠ 幂等账末行缺换行，已补齐：%s 第 %d 行\n'
+                                 % (path, lineno))
+        self.journal_count, self.journal_head = len(chain) - 1, chain[-1]
+        self.journal_chain = chain
         return intents, tickets, aborted
+
+    def _truncate_journal(self, end, lineno, why):
+        size = os.fstat(self.journal.fd).st_size
+        if size != end:
+            os.ftruncate(self.journal.fd, end)
+            os.fsync(self.journal.fd)
+        sys.stderr.write('⚠ 幂等账尾行不完整：%s 第 %d 行（%s），已截回 %d B\n'
+                         % (self.cfg['journal'], lineno, why, end))
+
+    def _journal_append(self, rec):
+        rec = dict(rec)
+        rec['_prev'] = self.journal_head
+        raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        self.journal.append_raw(raw)
+        self.journal_head = sha256_hex(raw)
+        self.journal_count += 1
+        self.journal_chain.append(self.journal_head)
 
     def _ensure_file(self, vs):
         if not os.path.exists(vs.path):
@@ -405,6 +494,37 @@ class Writer(threading.Thread):
                 t = vs.tickets.get(int(rec['ticket']))
                 if t:
                     t['state'] = 'used'
+
+    def _verify_journal_anchors(self):
+        """卷首锚点对账：账被清空/中段删改 ⇒ 拒启；仅最后一条丢失 ⇒ 放行并告警。
+        Header anchors vs journal: cleared/edit-in-middle ⇒ refuse; only the last record lost ⇒ warn."""
+        try:
+            jsize = os.fstat(self.journal.fd).st_size
+        except OSError:
+            jsize = 0
+        for vs in self.volumes.values():
+            rec = vs.header_last or {}
+            if 'idem_count' not in rec:
+                continue
+            k = int(rec['idem_count'])
+            head = rec.get('idem_head') or ''
+            prev = rec.get('idem_prev') or ''
+            if k <= self.journal_count:
+                if self.journal_chain[k] != head:
+                    raise WatchError(
+                        'E_JOURNAL_CORRUPT',
+                        '账本 %s：卷 %s 锚点 #%d 的链头不符（中段被改/删）'
+                        % (self.cfg['journal'], vs.name, k))
+            elif (k == self.journal_count + 1 and jsize > 0
+                  and self.journal_chain[-1] == prev):
+                sys.stderr.write(
+                    '⚠ 幂等账尾记录丢失 1 条（卷 %s 锚点 #%d，实际 %d 条），按尾行截断放行\n'
+                    % (vs.name, k, self.journal_count))
+            else:
+                raise WatchError(
+                    'E_JOURNAL_CORRUPT',
+                    '账本 %s：卷 %s 锚点 %d 条，实际 %d 条（被清空/截短/中段删除）'
+                    % (self.cfg['journal'], vs.name, k, self.journal_count))
 
     def _load_header(self, vs):
         try:
@@ -551,7 +671,7 @@ class Writer(threading.Thread):
             'attachment': attachment, 'ticket': no if ticket is not None else None,
             'at': at,
         }
-        self.journal.append(intent)                   # 第 2 步：先记意图并 fsync
+        self._journal_append(intent)                  # 第 2 步：先记意图并 fsync
 
         try:
             with self._gate_scope(vs, no):            # 第 3 步：写入 + fsync（G1）
@@ -571,8 +691,8 @@ class Writer(threading.Thread):
                     'from_size': size_now, 'to_size': intent['pre_size'],
                     'tail_sha256': sha256_hex(tail), 'idem': idem,
                 })
-            self.journal.append({'t': 'A', 'vol': vs.name, 'idem': idem,
-                                 'at': _now_iso(), 'why': str(exc)[:200]})
+            self._journal_append({'t': 'A', 'vol': vs.name, 'idem': idem,
+                                  'at': _now_iso(), 'why': str(exc)[:200]})
             raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
 
         # 写后自检：偏移处字节哈希必须对得上，否则停机报红
@@ -611,8 +731,8 @@ class Writer(threading.Thread):
         self.idem_sha[(vs.name, idem)] = body_sha
         if ticket is not None:
             vs.tickets[int(ticket)]['state'] = 'used'
-            self.journal.append({'t': 'U', 'vol': vs.name, 'no': int(ticket),
-                                 'at': at})
+            self._journal_append({'t': 'U', 'vol': vs.name, 'no': int(ticket),
+                                  'at': at})
         return ok(receipt)
 
     def _attachment(self, vs, req, body_b, no, line):
@@ -665,7 +785,7 @@ class Writer(threading.Thread):
         at = _now_iso()
         rec = {'t': 'T', 'vol': vs.name, 'no': no, 'who': req['author'],
                'title': req.get('title', ''), 'at': at}
-        self.journal.append(rec)
+        self._journal_append(rec)
         vs.tickets[no] = {'no': no, 'vol': vs.name, 'who': req['author'],
                           'title': req.get('title', ''), 'state': 'reserved',
                           'at': at}
@@ -679,7 +799,7 @@ class Writer(threading.Thread):
         if not t or t['state'] != 'reserved':
             raise WatchError('E_TICKET', '票不可废：%r' % req.get('ticket'))
         t['state'] = 'burned'
-        self.journal.append({'t': 'B', 'vol': vs.name, 'no': no, 'at': _now_iso()})
+        self._journal_append({'t': 'B', 'vol': vs.name, 'no': no, 'at': _now_iso()})
         return ok({'ticket': no, 'state': 'burned'})
 
     # ---- header sidecar ----
@@ -706,6 +826,10 @@ class Writer(threading.Thread):
                 'tail_sha256': sha256_hex(tail),
                 'vol_digest': 'sha256:' + vs.digest,
                 'prev': vs.header_prev,
+                'idem_count': self.journal_count,
+                'idem_head': self.journal_head,
+                'idem_prev': (self.journal_chain[-2]
+                              if self.journal_count >= 2 else ''),
             }
             raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
             os.write(vs.header_fd, raw + b'\n')
@@ -865,6 +989,10 @@ def make_server(cfg, app):
     return srv, None, (host, int(port))
 
 
+def _emit_err(exc):
+    sys.stderr.write(json.dumps(err(exc), ensure_ascii=False) + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='daybook 值守端（唯一写者）')
     ap.add_argument('--config', required=True, help='JSON 配置')
@@ -873,23 +1001,23 @@ def main(argv=None):
         cfg = load_config(args.config)
         token = read_token(cfg)
     except Exception as exc:                         # noqa: BLE001
-        print(json.dumps(err(WatchError('E_INTERNAL', str(exc))), ensure_ascii=False))
+        _emit_err(WatchError('E_INTERNAL', str(exc)))
         return 2
     writer = Writer(cfg)
     writer.start()
     if not writer.ready.wait(30):
-        print(json.dumps(err(WatchError('E_INTERNAL', '启动超时')), ensure_ascii=False))
+        _emit_err(WatchError('E_INTERNAL', '启动超时'))
         return 2
     if writer.start_error is not None:
         exc = writer.start_error
         code = exc.code if isinstance(exc, WatchError) else 'E_INTERNAL'
-        print(json.dumps(err(WatchError(code, str(exc))), ensure_ascii=False))
+        _emit_err(WatchError(code, str(exc)))
         writer.stop()
         return 2
     try:
         server, sock_path, addr = make_server(cfg, App(writer, token))
     except Exception as exc:                         # noqa: BLE001
-        print(json.dumps(err(WatchError('E_INTERNAL', str(exc))), ensure_ascii=False))
+        _emit_err(WatchError('E_INTERNAL', str(exc)))
         writer.stop()
         return 2
 

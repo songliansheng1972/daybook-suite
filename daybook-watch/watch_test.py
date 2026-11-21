@@ -109,6 +109,80 @@ def head_line(path, marker):
     return None
 
 
+def _seed_journal(tmp, cfg, cfg_path, ns, n):
+    p, log = start_daemon(tmp, cfg_path)
+    for i in range(n):
+        append(ns, 'yj', '报', '种子%d' % i, '皮特', 'seed-%d' % i)
+    hp = os.path.join(os.path.dirname(cfg['volumes']['yj']['path']),
+                      '.%s.卷首头.jsonl' % os.path.basename(cfg['volumes']['yj']['path']))
+    for _ in range(100):
+        if os.path.exists(hp) and 'idem_count' in open(hp, encoding='utf-8').read():
+            break
+        time.sleep(0.05)
+    p.send_signal(signal.SIGTERM)
+    p.wait(10)
+    log.close()
+    return cfg['journal']
+
+
+def _boot_expect_fail(cfg_path):
+    r = subprocess.run([sys.executable, WATCHD, '--config', cfg_path],
+                       capture_output=True, text=True, timeout=15)
+    return r.returncode, (r.stdout + r.stderr)
+
+
+def test_journal_corruption():
+    """三种坏法：清空/中段坏行/尾行截断。前二拒启，尾行放行并跳过。"""
+    # ① 清空
+    tmp, cfg, cfg_path, ns = make_env()
+    try:
+        j = _seed_journal(tmp, cfg, cfg_path, ns, 1)
+        open(j, 'w').close()
+        rc, out = _boot_expect_fail(cfg_path)
+        check('坏法①清空幂等账 ⇒ 拒启', rc == 2 and 'E_JOURNAL_CORRUPT' in out,
+              (rc, out.strip()[-160:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ② 中段坏行
+    tmp, cfg, cfg_path, ns = make_env()
+    try:
+        j = _seed_journal(tmp, cfg, cfg_path, ns, 3)
+        raw = open(j, 'rb').read().split(b'\n')
+        raw[1] = b'{not-json}'
+        open(j, 'wb').write(b'\n'.join(raw))
+        rc, out = _boot_expect_fail(cfg_path)
+        check('坏法②中段坏行 ⇒ 拒启且报行号',
+              rc == 2 and 'E_JOURNAL_CORRUPT' in out and '第 2 行' in out,
+              (rc, out.strip()[-200:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ③ 尾行截断（留残片，非清空）
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        j = _seed_journal(tmp, cfg, cfg_path, ns, 2)
+        size0 = os.path.getsize(j)
+        raw = open(j, 'rb').read()          # 先读进内存，再截断写回（顺序反了会读到空文件）
+        open(j, 'wb').write(raw[:-40])
+        p, log = start_daemon(tmp, cfg_path)
+        size1 = os.path.getsize(j)          # 启动时已截回：必须在续写前量
+        check('坏法③尾行截断 ⇒ 正常启动', True)
+        check('坏法③账确实变短', size1 < size0, (size0, size1))
+        logtxt = open(os.path.join(tmp, 'daemon.log'), encoding='utf-8',
+                      errors='replace').read()
+        check('坏法③启动时明确告警并截回', '尾记录丢失' in logtxt or '尾行' in logtxt,
+              logtxt[-200:])
+        check('坏法③截回后仍可续写', append(ns, 'yj', '报', '截后', '皮特', 'after-cut')['ok'])
+        check('坏法③账尾恢复为完整行', open(j, 'rb').read().endswith(b'\n'))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -288,6 +362,8 @@ def main():
         except Exception:                            # noqa: BLE001
             p.kill()
         log.close()
+
+    test_journal_corruption()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
