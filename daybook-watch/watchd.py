@@ -215,8 +215,17 @@ class Volume:
 def _migrate_legacy_f(cfg, jp, lines, recs, stamp, before_b, before_n):
     """把旧版写进幂等账的 `t='F'` 行迁出，并重排 `_prev` 链、追加修正后的卷首锚点。
     F 只是终态记忆，可从意图 + 卷上字节重算，故「删掉 F 行」是可判定的安全修复。
+    ★ 守卫：终态账非空时拒绝迁移——迁移会让意图行号整体位移，既有 F 的 seq 绑定失效。
     Drop legacy F rows from the intent journal (they stole intent line slots), re-chain what
-    remains, then append corrected header anchors. F states are recomputed during recovery."""
+    remains, then append corrected header anchors. Refuse when the terminal ledger is already
+    non-empty: shifting line numbers would break every existing `seq` binding."""
+    tp = cfg.get('terminal')
+    if tp and os.path.exists(tp) and os.path.getsize(tp) > 0:
+        return None, (
+            '幂等账含旧版 F 行，但终态账 %s 非空：迁移会使意图行号整体位移、'
+            '已有 F 的 seq/intent_sha 绑定失效，故拒绝迁移，账未改动。'
+            '人工步骤：先备份并清空终态账 %s（终态可由意图+卷上字节重算），'
+            '再执行 watch_client.py repair；或从备份恢复幂等账后重启。' % (tp, tp))
     if any('_prev' in rec for rec in recs):
         kept, prev = [], ''
         for raw, rec in zip(lines, recs):
@@ -272,7 +281,7 @@ def _migrate_legacy_f(cfg, jp, lines, recs, stamp, before_b, before_n):
         _fsync_dir(vsdir)
     return {'before_bytes': before_b, 'after_bytes': len(data_new),
             'before_lines': before_n, 'after_lines': len(kept),
-            'legacy_f_moved': len(lines) - len(kept), 'backup': bak}
+            'legacy_f_moved': len(lines) - len(kept), 'backup': bak}, None
 
 
 def repair_config(path):
@@ -352,9 +361,16 @@ def repair_config(path):
             elif any(json.loads(r).get('t') == 'F' for r in lines):
                 # 1b) 旧版把 t='F' 终态写进幂等账，占了意图的行号空间（锚点必错位）。
                 #     其余行已严格过链校验 ⇒ 把 F 行迁出并重排 _prev，属可判定的安全修复。
-                report['journal'] = _migrate_legacy_f(
+                row, err = _migrate_legacy_f(
                     cfg, jp, lines, [json.loads(r) for r in lines], stamp,
                     before_b, before_n)
+                if err:
+                    report['unrepairable'].append(err)
+                    report['journal'] = {'before_bytes': before_b, 'after_bytes': before_b,
+                                         'before_lines': before_n, 'after_lines': before_n,
+                                         'backup': None, 'legacy_f_refused': True}
+                else:
+                    report['journal'] = row
             elif report['journal'] is None:
                 report['journal'] = {'before_bytes': before_b, 'after_bytes': len(data),
                                      'before_lines': before_n,

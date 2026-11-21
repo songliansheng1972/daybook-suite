@@ -1009,6 +1009,66 @@ def test_journal_write_error_code():
     check('不泄漏 OSError 路径', '/secret/path' not in msg, msg)
 
 
+def test_repair_legacyf_guard_and_idempotent():
+    """终态账非空时 repair 拒绝迁移；清空终态账后迁移成功，连跑两次内容一致。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        r1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A', idem='a' * 32)
+        r2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem='b' * 32)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        jl = _lines(cfg['journal'])
+        # 旧 F 插在两条意图之间，使故障后 I2 的 seq 由 3 位移到 2。
+        i2 = json.loads(jl[1])
+        forge = {'t': 'F', 'vol': 'yj', 'idem': r1['idem'], 'seq': 1,
+                 'state': 'committed', '_prev': sha256_hex(jl[0]),
+                 'at': '2026-01-01T00:00:00', 'why': 'legacy'}
+        fraw = json.dumps(forge, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        i2['_prev'] = sha256_hex(fraw)
+        i2raw = json.dumps(i2, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        _write_lines(cfg['journal'], [jl[0], fraw, i2raw])
+        hp = os.path.join(os.path.dirname(vol), '.%s.卷首头.jsonl'
+                          % os.path.basename(vol))
+        hlast = json.loads(_lines(hp)[-1])
+        hlast.update({'idem_count': 3, 'idem_head': sha256_hex(i2raw),
+                      'idem_prev': sha256_hex(fraw)})
+        with open(hp, 'ab') as f:
+            f.write(json.dumps(hlast, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n')
+        term = {'t': 'F', 'vol': 'yj', 'idem': r2['idem'], 'seq': 3,
+                'intent_sha': sha256_hex(i2raw), 'state': 'committed',
+                '_prev': '', 'at': '2026-01-01T00:00:01', 'why': 'new'}
+        _write_lines(_terminal_path(cfg), [
+            json.dumps(term, ensure_ascii=False, sort_keys=True).encode('utf-8')])
+        before = open(cfg['journal'], 'rb').read()
+        cmd = [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'),
+               'repair', '--config', cfg_path]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        unchanged = open(cfg['journal'], 'rb').read() == before
+        blob = r.stdout + r.stderr
+        print('READ LEGACYF-GUARD rc=%d refused=%s unchanged=%s'
+              % (r.returncode, '拒绝迁移' in blob, unchanged))
+        check('终态账非空 ⇒ 拒绝迁移', r.returncode == 6 and '拒绝迁移' in blob,
+              blob.strip()[-180:])
+        check('拒绝时账一字未动', unchanged)
+        _write_lines(_terminal_path(cfg), [])      # 人工步骤：清空终态账
+        r2 = subprocess.run(cmd, capture_output=True, text=True)
+        h1 = sha256_hex(open(cfg['journal'], 'rb').read())
+        r3 = subprocess.run(cmd, capture_output=True, text=True)
+        h2 = sha256_hex(open(cfg['journal'], 'rb').read())
+        print('READ LEGACYF-RERUN rc=%d,%d same=%s'
+              % (r2.returncode, r3.returncode, h1 == h2))
+        check('清空终态账后可迁移且 boot=ok',
+              r2.returncode == 0 and json.loads(r2.stdout.strip().splitlines()[-1]
+                                               ).get('boot') == 'ok', r2.returncode)
+        check('连跑两次内容幂等', h1 == h2, (h1[:12], h2[:12]))
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -1208,6 +1268,7 @@ def main():
     test_repair_legacy_f()
     test_truncated_only_intent_self_heal()
     test_journal_write_error_code()
+    test_repair_legacyf_guard_and_idempotent()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
