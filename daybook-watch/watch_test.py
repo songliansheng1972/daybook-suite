@@ -776,6 +776,17 @@ def _terminal_path(cfg):
                         '.值守端.终态账.jsonl')
 
 
+def _terminal_anchor_path(cfg):
+    return os.path.join(os.path.dirname(cfg['volumes']['yj']['path']),
+                        '.值守端.终态账.锚.jsonl')
+
+
+def _write_terminal_anchor(cfg, count, head):
+    rec = {'t': 'TA', 'count': count, 'head': head, 'at': '2026-01-01T00:00:00'}
+    _write_lines(_terminal_anchor_path(cfg), [
+        json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')])
+
+
 def test_tail_loss_repeatable():
     """红二：尾丢放行后 F 不得占意图行号。尾丢→boot1/2/3 全 OK，主账行数不变。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -866,8 +877,10 @@ def test_forged_abort_not_masking():
         forge = {'t': 'F', 'vol': 'yj', 'idem': r1['idem'], 'seq': 1,
                  'intent_sha': sha256_hex(jl[0]), 'state': 'aborted',
                  '_prev': '', 'at': '2026-01-01T00:00:00', 'why': 'forged'}
+        fraw = json.dumps(forge, ensure_ascii=False, sort_keys=True).encode('utf-8')
         with open(_terminal_path(cfg), 'ab') as f:
-            f.write(json.dumps(forge, ensure_ascii=False, sort_keys=True).encode('utf-8') + b'\n')
+            f.write(fraw + b'\n')
+        _write_terminal_anchor(cfg, 1, sha256_hex(fraw))
         p, log = start_daemon(tmp, cfg_path)
         d1 = append(ns, 'yj', '报', '甲', '皮特', 'body-A', idem=r1['idem'])
         d2 = append(ns, 'yj', '报', '乙', '皮特', 'body-B', idem=r2['idem'])
@@ -1039,8 +1052,9 @@ def test_repair_legacyf_guard_and_idempotent():
         term = {'t': 'F', 'vol': 'yj', 'idem': r2['idem'], 'seq': 3,
                 'intent_sha': sha256_hex(i2raw), 'state': 'committed',
                 '_prev': '', 'at': '2026-01-01T00:00:01', 'why': 'new'}
-        _write_lines(_terminal_path(cfg), [
-            json.dumps(term, ensure_ascii=False, sort_keys=True).encode('utf-8')])
+        traw = json.dumps(term, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        _write_lines(_terminal_path(cfg), [traw])
+        _write_terminal_anchor(cfg, 1, sha256_hex(traw))
         before = open(cfg['journal'], 'rb').read()
         cmd = [sys.executable, '-B', os.path.join(HERE, 'watch_client.py'),
                'repair', '--config', cfg_path]
@@ -1067,6 +1081,86 @@ def test_repair_legacyf_guard_and_idempotent():
         if p is not None and p.poll() is None:
             p.kill()
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_terminal_last_line_lost_refused():
+    """删终态账末行（aborted）且其后有已回执条：锚点/截断覆盖检查必须拒启，卷不动。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    vol = cfg['volumes']['yj']['path']
+    p = log = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'base')
+        s0 = os.path.getsize(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        _append_fake_intent(cfg, {
+            't': 'I', 'vol': 'yj', 'idem': 'q' * 32, 'no': 902, 'line': 1,
+            'line_sha256': '0' * 64, 'pre_size': s0, 'entry_sha256': '0' * 64,
+            'len': 200, 'digest_after': '0' * 64, 'digest_prev': '0' * 64,
+            'body_bytes': 10, 'body_sha256': sha256_hex('q'), 'at': '2026-01-01T00:00:00'})
+        _boot_stats(tmp, cfg_path, vol)            # 作废 + 写 F + 锚点
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', 'C', '皮特', 'C-short')   # 落在 s0，比 200 短
+        s1 = os.path.getsize(vol)
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        term = _lines(_terminal_path(cfg))
+        _write_lines(_terminal_path(cfg), term[:-1])     # 只删末行，锚点仍记原条数
+        before = open(vol, 'rb').read()
+        rc1, out1 = _boot_expect_fail(cfg_path)
+        same1 = open(vol, 'rb').read() == before
+        # 再把终态账与锚点整份删掉：无锚点可依，靠「截断覆盖已回执条目」兜底
+        for pth in (_terminal_path(cfg), _terminal_anchor_path(cfg)):
+            if os.path.exists(pth):
+                os.remove(pth)
+        rc2, out2 = _boot_expect_fail(cfg_path)
+        same2 = open(vol, 'rb').read() == before
+        print('READ TERMLOSS rc=%d,%d size=%d->%d same=%s,%s guard=%s'
+              % (rc1, rc2, s1, os.path.getsize(vol), same1, same2,
+                 'anchor' if '被截短' in out1 else
+                 ('acked' if '已回执条目' in out2 else '?')))
+        check('删末行 ⇒ 拒启', rc1 == 2 and 'E_JOURNAL_CORRUPT' in out1, out1[-160:])
+        check('删末行：卷字节一字未变', same1)
+        check('无锚点整份删：被截区段覆盖已回执条目 ⇒ 拒启',
+              rc2 == 2 and 'E_LEDGER_INTEGRITY' in out2 and '已回执条目' in out2,
+              out2[-200:])
+        check('无锚点整份删：卷字节一字未变', same2)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_terminal_anchor_green():
+    """末行 committed 被删 / 末行无换行残片 / 整份删除（安全态）三种都应仍绿。"""
+    def seed_boot():
+        tmp, cfg, cfg_path, ns = make_env()
+        p, log = start_daemon(tmp, cfg_path)
+        append(ns, 'yj', '报', '底', '皮特', 'green-base')
+        p.send_signal(signal.SIGTERM); p.wait(10); log.close()
+        _boot_stats(tmp, cfg_path, cfg['volumes']['yj']['path'])   # 生成 F(committed)+锚
+        return tmp, cfg, cfg_path, ns
+
+    out = {}
+    for mode in ('drop-committed', 'no-newline', 'whole-file'):
+        tmp, cfg, cfg_path, ns = seed_boot()
+        try:
+            if mode == 'drop-committed':
+                term = _lines(_terminal_path(cfg))
+                _write_lines(_terminal_path(cfg), term[:-1])
+            elif mode == 'no-newline':
+                with open(_terminal_path(cfg), 'ab') as f:
+                    f.write(b'{"t":"F","seq":')       # 半条，无换行
+            else:
+                os.remove(_terminal_path(cfg))
+            s, n, b = _boot_stats(tmp, cfg_path, cfg['volumes']['yj']['path'])
+            out[mode] = (b, s, n)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print('READ TERM-GREEN %s' % ' '.join('%s=%s/%s/%s' % (k, v[0], v[1], v[2])
+                                          for k, v in out.items()))
+    check('三种终态账损坏态修后仍 boot=OK',
+          all(v[0] == 'OK' for v in out.values()), out)
+    check('恢复不丢已回执条', all(v[2] == 1 for v in out.values()), out)
 
 
 def main():
@@ -1269,6 +1363,8 @@ def main():
     test_truncated_only_intent_self_heal()
     test_journal_write_error_code()
     test_repair_legacyf_guard_and_idempotent()
+    test_terminal_last_line_lost_refused()
+    test_terminal_anchor_green()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))

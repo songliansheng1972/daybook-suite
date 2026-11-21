@@ -83,6 +83,8 @@ def load_config(path):
     first_dir = os.path.dirname(next(iter(vols.values()))['path'])
     cfg.setdefault('journal', os.path.join(first_dir, '.值守端.幂等账.jsonl'))
     cfg.setdefault('terminal', os.path.join(first_dir, '.值守端.终态账.jsonl'))
+    cfg.setdefault('terminal_anchor',
+                   os.path.join(first_dir, '.值守端.终态账.锚.jsonl'))
     cfg.setdefault('repair_journal', os.path.join(first_dir, '.值守端.修复账.jsonl'))
     return cfg
 
@@ -130,6 +132,7 @@ class TerminalJournal(Journal):
     def __init__(self, path):
         super().__init__(path)
         self.head = ''
+        self.count = 0
 
     def append_f(self, rec):
         rec = dict(rec)
@@ -137,6 +140,7 @@ class TerminalJournal(Journal):
         raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
         self.append_raw(raw)
         self.head = sha256_hex(raw)
+        self.count += 1
 
 
 def _fsync_dir(path):
@@ -449,6 +453,7 @@ class Writer(threading.Thread):
         self.gate = None
         self.journal = None
         self.terminal = None
+        self.terminal_anchor = None
         self.finalized = {}
         self.journal_count = 0
         self.journal_head = ''
@@ -529,6 +534,7 @@ class Writer(threading.Thread):
             raise WatchError('E_GATE_REQUIRED', '号卷必须配置 gate_module（G3）')
         self.journal = Journal(cfg['journal'])
         self.terminal = TerminalJournal(cfg['terminal'])
+        self.terminal_anchor = Journal(cfg['terminal_anchor'])
         self.repair = Journal(cfg['repair_journal'])
         intents, ticket_recs, aborted = self._load_journal()
         by_seq = {int(r.get('seq') or 0): r
@@ -678,12 +684,15 @@ class Writer(threading.Thread):
         Terminal ledger: verify the `_prev` chain and bind every F to its intent by
         `seq` + `intent_sha`. A trailing fragment may be dropped; anything else refuses."""
         self.finalized = {}
+        self.terminal_chain = ['']
         path = self.cfg['terminal']
         fd = self.terminal.fd
         size = os.fstat(fd).st_size
         data = os.pread(fd, size, 0) if size else b''
         if not data:
             self.terminal.head = ''
+            self.terminal.count = 0
+            self._verify_terminal_anchor()
             return
         raw_lines = data.split(b'\n')
         tail = b'' if data.endswith(b'\n') else raw_lines.pop()
@@ -693,6 +702,7 @@ class Writer(threading.Thread):
         for idx, raw in enumerate(raw_lines, 1):
             rec = self._take_terminal(path, idx, raw, prev)
             prev = sha256_hex(raw)
+            self.terminal_chain.append(prev)
             valid_end += len(raw) + 1
             self._bind_terminal(rec, by_seq, path, idx)
         if tail:
@@ -706,10 +716,70 @@ class Writer(threading.Thread):
                                  % valid_end)
             else:
                 prev = sha256_hex(tail)
+                self.terminal_chain.append(prev)
                 self._bind_terminal(rec, by_seq, path, lineno)
                 os.write(fd, b'\n')
                 os.fsync(fd)
         self.terminal.head = prev
+        self.terminal.count = len(self.terminal_chain) - 1
+        self._verify_terminal_anchor()
+
+    def _read_terminal_anchor(self):
+        """读终态账锚点（追加记录，取最后一条）；末行残片忽略。"""
+        path = self.cfg['terminal_anchor']
+        try:
+            with open(path, 'rb') as f:
+                data = f.read()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise WatchError(
+                'E_JOURNAL_WRITE',
+                '终态账锚读取失败（%s）'
+                % (getattr(exc, 'strerror', None) or type(exc).__name__)) from None
+        rec = None
+        for raw in data.split(b'\n'):
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(row, dict) and 'count' in row:
+                rec = row
+        if rec is None:
+            return None
+        return int(rec['count']), rec.get('head') or ''
+
+    def _verify_terminal_anchor(self):
+        """终态账的外部锚点：条数 + 链头。缺锚/被截短不得默认放行。
+        整份缺失（0 条且锚点 >0）按全损重建；真正的截断由「已回执覆盖」检查兜底。"""
+        m = self.terminal.count
+        a = self._read_terminal_anchor()
+        if a is None:
+            if m > 0:
+                raise WatchError(
+                    'E_JOURNAL_CORRUPT',
+                    '终态账 %s 有 %d 条记录但缺少外部锚点 %s——无法证明未被截短，拒启交人。'
+                    '人工步骤：确认未被篡改后，备份并删除终态账再重启'
+                    '（终态将从意图+卷上字节重算）'
+                    % (self.cfg['terminal'], m, self.cfg['terminal_anchor']))
+            return
+        n, head = a
+        if m == 0 and n > 0:
+            sys.stderr.write('⚠ 终态账整份缺失（锚点记 %d 条）：按全损重建；'
+                             '任何截断都会先核对是否覆盖已回执条目\n' % n)
+            return
+        if m < n:
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账被截短：锚点记 %d 条，实际 %d 条——疑似丢末行/外部改动，拒启交人；'
+                '未擅自截断任何卷字节' % (n, m))
+        if self.terminal_chain[n] != head:
+            raise WatchError(
+                'E_JOURNAL_CORRUPT',
+                '终态账锚点不符：第 %d 条链头应为 %s，实为 %s——疑似外部改动，拒启交人'
+                % (n, head[:12] or '<genesis>', self.terminal_chain[n][:12]))
 
     def _take_terminal(self, path, idx, raw, prev):
         try:
@@ -886,6 +956,11 @@ class Writer(threading.Thread):
                 'seq': seq, 'intent_sha': self.journal_chain[seq],
                 'state': state, 'at': _now_iso(), 'why': str(why)[:120],
             })
+            # 外部锚点：条数 + 链头。掉电/丢行后据此判断「终态账被截短」。
+            self.terminal_anchor.append({
+                't': 'TA', 'count': self.terminal.count,
+                'head': self.terminal.head, 'at': _now_iso(),
+            })
         except OSError as exc:
             raise WatchError(
                 'E_JOURNAL_WRITE',
@@ -917,9 +992,23 @@ class Writer(threading.Thread):
                 t['state'] = 'used'
         self._finalize(vs, rec, 'committed', '哈希相符，回执已补')
 
+    def _truncation_victim(self, vs, intents, start, pre, size):
+        """要截掉的 [pre,size) 是否覆盖任何「字节完整且哈希相符」的后续意图。
+        An acked entry inside the region about to be truncated ⇒ never truncate silently."""
+        for other in intents[start + 1:]:
+            try:
+                opre, oln = int(other['pre_size']), int(other['len'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if opre < pre or opre >= size or opre + oln > size:
+                continue
+            if sha256_hex(os.pread(vs.fd, oln, opre)) == other.get('entry_sha256'):
+                return other, opre, oln
+        return None
+
     def _recover(self, vs, intents, aborted):
         cursor = None
-        for rec in intents:
+        for idx, rec in enumerate(intents):
             seq = int(rec.get('seq') or 0)
             pre, ln = int(rec['pre_size']), int(rec['len'])
             idem = rec.get('idem')
@@ -967,6 +1056,15 @@ class Writer(threading.Thread):
                 continue
             if size < pre + ln:
                 if size > pre:
+                    hit = self._truncation_victim(vs, intents, idx, pre, size)
+                    if hit is not None:
+                        other, opre, oln = hit
+                        raise WatchError(
+                            'E_LEDGER_INTEGRITY',
+                            '恢复：%s 意图 #%d 需截回偏移 %d，但被截区段覆盖已回执条目 #%d'
+                            '（idem %s，偏移 %d，%d B，共差 %d B）——拒绝静默截断，拒启交人'
+                            % (vs.name, seq, pre, int(other.get('seq') or 0),
+                               str(other.get('idem'))[:12], opre, oln, size - pre))
                     tail = os.pread(vs.fd, size - pre, pre)
                     tfd = self._open_rw(vs)
                     try:
@@ -1425,6 +1523,8 @@ class Writer(threading.Thread):
             self.journal.close()
         if self.terminal:
             self.terminal.close()
+        if self.terminal_anchor:
+            self.terminal_anchor.close()
         if self.repair:
             self.repair.close()
         for vs in self.volumes.values():
