@@ -103,6 +103,7 @@ class Journal:
             os.makedirs(d, exist_ok=True)
         # O_RDWR：读/截尾也走这个 fd（pread/ftruncate），不按路径重开。
         self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        _fsync_dir(d or '.')          # 目录项落盘：掉电后「账整份消失」的概率面
 
     def append(self, rec):
         raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
@@ -229,6 +230,7 @@ def repair_config(path):
             if cut:
                 bak = '%s.bak.%s' % (jp, stamp)
                 shutil.copyfile(jp, bak)
+                _fsync_dir(os.path.dirname(jp) or '.')
                 fd = os.open(jp, os.O_RDWR)
                 try:
                     os.ftruncate(fd, cut)
@@ -288,6 +290,7 @@ def repair_config(path):
             bak = '%s.tail.%s' % (vp, stamp)
             with open(bak, 'wb') as f:
                 f.write(data[boundary:])
+            _fsync_dir(os.path.dirname(vp) or '.')
             fd = os.open(vp, os.O_RDWR)
             try:
                 os.ftruncate(fd, boundary)
@@ -1073,6 +1076,7 @@ class Writer(threading.Thread):
             if vs.header_fd is None:
                 vs.header_fd = os.open(vs.header_path,
                                        os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                _fsync_dir(vs.dir)    # 新建卷首 sidecar：目录项也落盘
             tail_n = min(4096, vs.size)
             tail = os.pread(vs.fd, tail_n, vs.size - tail_n)
             vs.header_seq += 1

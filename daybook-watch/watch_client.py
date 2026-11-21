@@ -110,11 +110,28 @@ def _read_claim(path, tries=60):
     return ''
 
 
+def _fsync_dir(path):
+    """目录项落盘（创建/改名后）；只覆盖本机掉电语义，不保证网络盘。
+    Persist a directory entry after create/rename; local power-loss semantics only, never a
+    guarantee on network filesystems."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _backup_bad(path):
     stamp = time.strftime('%Y%m%d_%H%M%S')
     dst = '%s.bad.%s.%d' % (path, stamp, os.getpid())
     try:
         os.replace(path, dst)
+        _fsync_dir(os.path.dirname(path))
         return dst
     except OSError:
         return None
@@ -189,6 +206,7 @@ def session_idem(args, fingerprint=None):
             os.fsync(fd)
         finally:
             os.close(fd)
+        _fsync_dir(os.path.dirname(path))     # 占位文件目录项也落盘
         setattr(args, '_idem_session', mine)
         _prune_claims(os.path.dirname(path))
         return mine
