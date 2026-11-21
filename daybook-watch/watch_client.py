@@ -48,7 +48,8 @@ def request(args, req, timeout=30):
         f = s.makefile('rb')
         line = f.readline(MAX_FRAME + 1)
     except socket.timeout:
-        raise WatchError('E_INTERNAL', '等待回执超时')
+        raise WatchError('E_INTERNAL', '等待回执超时（结果未知：可能已落也可能未落）'
+                                       '·重试请沿用原 --idem，不要换号')
     finally:
         s.close()
     if not line:
@@ -71,10 +72,23 @@ def _body(args):
     return sys.stdin.read()
 
 
+def session_idem(args):
+    """本次会话的幂等号：给了 --idem 就原样复用；没给只生成一次，同一 args 上重试不换号。
+    The session idempotency key: reuse --idem when given; otherwise generate exactly once and
+    reuse it for retries on the same args object (a CLI process is one session).
+    ★ 回执丢失后重试必须沿用同一个号，否则会落两条同文条目。
+    ★ A retry after a lost receipt must reuse this key, or the volume gets two identical entries."""
+    idem = getattr(args, 'idem', None) or getattr(args, '_idem_session', None)
+    if not idem:
+        idem = uuid.uuid4().hex
+        setattr(args, '_idem_session', idem)
+    return idem
+
+
 def cmd_append(args):
     body = _body(args).rstrip('\n')
     req = {
-        'op': 'append', 'idem': args.idem or uuid.uuid4().hex,
+        'op': 'append', 'idem': session_idem(args),
         'volume': args.volume, 'kind': args.kind, 'title': args.title,
         'author': args.author, 'body': body,
         'body_sha256': sha256_hex(body),
@@ -171,7 +185,13 @@ def main(argv=None):
     try:
         resp = args.func(args)
     except WatchError as exc:
-        print(json.dumps(err(exc), ensure_ascii=False))
+        out = err(exc)
+        if args.cmd == 'append':
+            idem = getattr(args, '_idem_session', None) or getattr(args, 'idem', None)
+            if idem:
+                out['idem'] = idem
+                out['hint'] = '重试请沿用原 --idem %s（不要换号）' % idem
+        print(json.dumps(out, ensure_ascii=False))
         return exit_code(exc.code)
     print(json.dumps(resp, ensure_ascii=False))
     return 0

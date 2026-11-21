@@ -224,6 +224,37 @@ def test_root_swap():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_client_idem_reuse():
+    """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        args = Namespace(socket=cfg['socket'], token_file=cfg['token_file'], token=None,
+                         host=None, port=0, volume='demo', kind='报', title='重试',
+                         author='皮特', body='retry-body', body_file=None, summary=None,
+                         to=None, idem=None, ticket=None, base_digest=None)
+        r1 = wc.cmd_append(args)
+        r2 = wc.cmd_append(args)       # 模拟回执丢失后的重试（同一会话，不换号）
+        text = open(cfg['volumes']['demo']['path'], encoding='utf-8').read()
+        pin = 'p' * 32
+        args.idem = pin
+        r3 = wc.cmd_append(args)
+        print('READ IDEM auto=%s retry_dup=%s body_count=%d pinned=%s'
+              % (r1['idem'], r2.get('dup'), text.count('retry-body'),
+                 r3['idem'] == pin))
+        check('同会话重试复用 idem', r1['idem'] == r2['idem'])
+        check('重试回执 dup=true', r2.get('dup') is True)
+        check('重试只落一条', text.count('retry-body') == 1)
+        check('--idem 原样生效', r3['idem'] == pin)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp, cfg, cfg_path, ns = make_env()
     yj, demo = cfg['volumes']['yj']['path'], cfg['volumes']['demo']['path']
@@ -406,6 +437,7 @@ def main():
 
     test_journal_corruption()
     test_root_swap()
+    test_client_idem_reuse()
 
     if FAIL:
         print('\n%d 项 FAIL：%s' % (len(FAIL), '、'.join(FAIL)))
