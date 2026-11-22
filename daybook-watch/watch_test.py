@@ -685,13 +685,12 @@ def test_refresh_head():
         try:
             wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
                             'idem': os.urandom(16).hex(),
-                            'head': (new_head + b'X').decode('utf-8'),
-                            'head_len': old_len})
+                            'head': 'N' * 100, 'head_len': 100})
             code = 'OK'
         except WatchError as exc:
             code, msg = exc.code, exc.message
-        check('刷首长度变化 ⇒ E_HEAD_LEN、卷/journal/账态/闸态全不动',
-              code == 'E_HEAD_LEN' and '长度' in msg
+        check('登记 411 B、递 100 B ⇒ E_HEAD_LEN、卷字节零改动',
+              code == 'E_HEAD_LEN' and '登记' in msg
               and open(vol, 'rb').read() == snap_vol
               and open(cfg['journal'], 'rb').read() == snap_j
               and open(cfg['gate_state'], 'rb').read() == snap_st
@@ -799,6 +798,62 @@ def test_refresh_head_replace():
             p.send_signal(signal.SIGTERM)
             p.wait(10)
         log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_head_unknown():
+    """卷首不是值守端写的（无 head_len 登记）⇒ E_HEAD_UNKNOWN，零写。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('refresh_head 未登记', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        append(ns, 'yj', '报', '旧卷', '皮特', 'old-volume')
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        log.close()
+        p = log = None
+        # 抹掉元数据里的 head_len 登记，模拟接入值守端之前就有的老卷。
+        hp = os.path.join(os.path.dirname(vol),
+                          '.%s.卷首头.jsonl' % os.path.basename(vol))
+        rows = []
+        with open(hp, encoding='utf-8') as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                rec.pop('head_len', None)
+                rows.append(json.dumps(rec, ensure_ascii=False))
+        with open(hp, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(rows) + '\n')
+        old = open(vol, 'rb').read()
+        head = _head_block(vol)
+        new = _mutate_head(head)
+        p, log = start_daemon(tmp, cfg_path)
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': new.decode('utf-8'), 'head_len': len(head)})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        check('卷首未登记 ⇒ E_HEAD_UNKNOWN、报文点名需人确认、零写',
+              code == 'E_HEAD_UNKNOWN' and '未登记' in msg and '人确认' in msg
+              and open(vol, 'rb').read() == old, (code, msg))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        if log is not None:
+            log.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -2315,6 +2370,7 @@ def main():
     test_repair_retry_same_idem()
     test_refresh_head()
     test_refresh_head_replace()
+    test_refresh_head_unknown()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

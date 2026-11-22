@@ -239,6 +239,7 @@ class Volume:
         self.last_byte_nl = True
         self.digest = sha256_hex(b'')
         self.legacy_block_sha = None
+        self.head_len = None            # 值守端自己初始化卷首时写下的长度（登记值）
         self.header_path = os.path.join(
             self.dir, '.%s.卷首头.jsonl' % os.path.basename(self.path))
         self.header_fd = None
@@ -633,9 +634,11 @@ class Writer(threading.Thread):
         self._verify_journal_anchors()                             # 全部对账通过
         self._precheck_plans()                                     # 待截计划只读复核
         for vs in self.volumes.values():
-            self._ensure_legacy_head(vs)                           # 空号卷卷首（对账后）
+            wrote_head = self._ensure_legacy_head(vs)              # 空号卷卷首（对账后）
             self._apply_plans(vs)                                  # 此时才允许 ftruncate
             self._scan(vs)
+            if wrote_head:
+                self._write_head_registration(vs)      # 元数据登记 head_len（非写账锚点）
         self._apply_writes()                                       # 收尾：主账/缓存尾修复+F
         for vs in self.volumes.values():
             for rec in ticket_recs.get(vs.name, []):
@@ -949,12 +952,14 @@ class Writer(threading.Thread):
 
     def _ensure_legacy_head(self, vs):
         if not vs.numbered or os.fstat(vs.fd).st_size > 0:
-            return
+            return False
         head = [LEGACY_HEAD[0]] + [
             LEGACY_HEAD[1] % (vs.name, time.strftime('%Y-%m-%d')),
         ] + LEGACY_HEAD[2:]
         data = ('\n'.join(head) + '\n').encode('utf-8')
         vs.lr.write(vs.rel, data, mode=safeio.WriteMode.APPEND_CREATE, pad_newline=False)
+        vs.head_len = len(data)
+        return True
 
     def _scan(self, vs):
         data = _read_fd(vs.fd)
@@ -1369,6 +1374,11 @@ class Writer(threading.Thread):
             vs.header_last = last
             vs.header_prev = prev
             vs.header_seq = int(last.get('seq', 0))
+            try:
+                hl = last.get('head_len')
+                vs.head_len = int(hl) if hl is not None else None
+            except (TypeError, ValueError):
+                vs.head_len = None
 
     def _apply_ticket(self, vs, rec):
         no = int(rec['no'])
@@ -1985,17 +1995,34 @@ class Writer(threading.Thread):
         except (TypeError, ValueError):
             raise WatchError('E_BAD_FRAME', 'head_len 须为整数') from None
         blk = head.encode('utf-8')
-        if old_len <= 0:
-            raise WatchError('E_HEAD_LEN', '卷首长度须为正：%d B；零写' % old_len)
+        reg = vs.head_len
+        if reg is None:
+            raise WatchError(
+                'E_HEAD_UNKNOWN',
+                '该卷卷首长度未登记，刷新卷首需先由人确认长度；'
+                '本操作只支持值守端自己初始化过的卷，零写')
+        if old_len != reg:
+            raise WatchError(
+                'E_HEAD_LEN',
+                '卷首长度必须等于登记的卷首长度：登记 %d B，本次 %d B；零写'
+                % (reg, old_len))
         if len(blk) != old_len:
             raise WatchError(
                 'E_HEAD_LEN',
-                '卷首长度不得变化：原 %d B，新 %d B；不做变长整档替换，零写'
-                % (old_len, len(blk)))
+                '新卷首字节数必须等于登记的卷首长度：登记 %d B，新 %d B；零写'
+                % (reg, len(blk)))
         if old_len > vs.size:
-            raise WatchError('E_HEAD_LEN',
-                             '卷首长度 %d B 超过当前卷长 %d B；零写'
-                             % (old_len, vs.size))
+            raise WatchError(
+                'E_HEAD_LEN',
+                '登记的卷首长度 %d B 超过当前卷长 %d B；零写'
+                % (old_len, vs.size))
+        reg_sha = (vs.header_last or {}).get('legacy_block_sha256')
+        if reg_sha:
+            cur_head = os.pread(vs.fd, old_len, 0)
+            if len(cur_head) != old_len or sha256_hex(cur_head) != reg_sha:
+                raise WatchError(
+                    'E_HEAD_LEN',
+                    '当前卷首与登记的卷首指纹不符（可能被外部改过或登记已过期）；零写')
 
         head_sha = sha256_hex(blk)
         dup = self.head_receipts.get((vs.name, idem))
@@ -2088,6 +2115,7 @@ class Writer(threading.Thread):
                             committed=False,
                             detail={'idem': idem, 'volume': vs.name,
                                     'error': str(exc)}) from None
+                self._write_head_registration(vs)
         except _GateStateFailure as exc:
             if rwfd is not None:
                 with contextlib.suppress(OSError):
@@ -2224,6 +2252,7 @@ class Writer(threading.Thread):
                 'min_no': vs.min_no, 'max_no': vs.max_no,
                 'last_no': vs.last_no, 'last_time': vs.last_time,
                 'legacy_block_sha256': vs.legacy_block_sha,
+                'head_len': vs.head_len,
                 'tail_sha256': sha256_hex(tail),
                 'vol_digest': 'sha256:' + vs.digest,
                 'prev': vs.header_prev,
@@ -2239,6 +2268,29 @@ class Writer(threading.Thread):
             vs.header_last = rec
         except Exception as exc:                     # noqa: BLE001
             sys.stderr.write('⚠ 卷首头追加失败（%s）：%s\n' % (vs.name, exc))
+
+    def _write_head_registration(self, vs):
+        """登记卷首长度/指纹；不带 idem_* 锚点，恢复期不当写账锚点用。"""
+        try:
+            if vs.header_fd is None:
+                vs.header_fd = os.open(vs.header_path,
+                                       os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                _fsync_dir(vs.dir)
+            vs.header_seq += 1
+            rec = {
+                'v': 1, 'seq': vs.header_seq, 'at': _now_iso(),
+                'kind': 'head_init', 'vol_size': vs.size,
+                'head_len': vs.head_len,
+                'legacy_block_sha256': vs.legacy_block_sha,
+                'prev': vs.header_prev,
+            }
+            raw = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode('utf-8')
+            os.write(vs.header_fd, raw + b'\n')
+            os.fsync(vs.header_fd)
+            vs.header_prev = sha256_hex(raw)
+            vs.header_last = rec
+        except Exception as exc:                     # noqa: BLE001
+            sys.stderr.write('⚠ 卷首头登记失败（%s）：%s\n' % (vs.name, exc))
 
     # ---- shutdown ----
     def stop(self):

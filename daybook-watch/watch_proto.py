@@ -40,6 +40,7 @@ EXIT_CODES = {
     'E_JOURNAL_WRITE': 6,
     'E_IDEM_CONFLICT': 2,
     'E_HEAD_LEN': 2,
+    'E_HEAD_UNKNOWN': 2,
 }
 
 
