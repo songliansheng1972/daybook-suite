@@ -504,6 +504,11 @@ def test_repair_stale_external_change():
         p, log = start_daemon(tmp, cfg_path)
         vol = cfg['volumes']['yj']['path']
         r = append(ns, 'yj', '报', '原条', '皮特', 'original')
+        rp = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                             'idem': r['idem'], 'vol_digest': r['vol_digest']})
+        check('正常回执链值 ⇒ repaired=True',
+              rp.get('repaired') is True and gate.mode_of(vol) == 0o444,
+              rp)
         st_before = gate.read_state(cfg['gate_state'])
         os.chmod(vol, 0o644)
         with open(vol, 'ab') as f:
@@ -518,11 +523,23 @@ def test_repair_stale_external_change():
             code, msg = exc.code, exc.message
         st_after = gate.read_state(cfg['gate_state'])
         ok, why = gate.verify(vol, state=st_after)
-        check('外部改卷 + 旧 vol_digest ⇒ E_STALE，账态不动',
-              code == 'E_STALE' and '当前卷字节' in msg
+        check('外部改卷 + 旧回执链值 ⇒ E_STALE，账态不动',
+              code == 'E_STALE' and '链指纹' in msg
               and st_after == st_before, (code, msg, st_after))
         check('洗白构造后 verify 仍红',
               ok is False, (ok, why))
+
+        current_sha = 'sha256:' + gate.sha256(vol)
+        code2 = ''
+        try:
+            wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                            'idem': r['idem'], 'vol_digest': current_sha})
+            code2 = 'OK'
+        except WatchError as exc:
+            code2 = exc.code
+        check('外部改卷 + 当前文件 sha ⇒ 仍 E_STALE，账态不动',
+              code2 == 'E_STALE'
+              and gate.read_state(cfg['gate_state']) == st_after, code2)
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)

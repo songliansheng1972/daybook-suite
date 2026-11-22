@@ -53,6 +53,13 @@
   改前缀同长度后 `E_STALE`、账态不动。`I`/`A` 改为按行序把 A 配到前面的 I，同 idem 的
   成功重试不再被全局中止集合误杀：`I–A–I` 构造 repair 可用且 verify PASS。
   窗口 A 文档改为「只有下一条 append 会重立账态」。
+- **格 2 补登 3**：`repair_state` 只认 **journal 重放出的链指纹**——请求 `vol_digest` 必须
+  等于 `_chain_matches_disk` 由 journal 的 `digest_prev/entry_sha256` 重算出的链值，否则
+  `E_STALE`；删掉「等于当前文件 sha 也放行」的分支。`E_STALE` 的 `current_digest` 仍回
+  当前文件 sha，仅作比对信息，不是通行证。实测：正常回执链值 `repaired=true`（卷 411→473，
+  `vol_digest=sha256:787b0835…`）；外部追加后再递当前文件 sha `sha256:6019a1e9…` ⇒
+  `E_STALE`、账态一字不动、`verify` 仍红；递旧回执链值同样 `E_STALE`。窗口 A 仍无后门。
+  报文原话：「核对的是 journal 重放出的链指纹，不是当前文件哈希」。
 - 实跑读数：444 号卷连续 3 条，卷长 472 → 533 → 594 B，账态 `size` 同长、
   `sha256` 同卷、`mode=0o444`，`gate.verify` 逐条 `True`，无哨兵；账态写失败注入
   `E_GATE_STATE` 后卷仍 594 B、账态未变、立即 `verify` 仍 `PASS`；第 4 条后 657 B。

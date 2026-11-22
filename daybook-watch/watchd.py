@@ -1881,11 +1881,11 @@ class Writer(threading.Thread):
             raise WatchError('E_BAD_FRAME', 'repair_state 须带 idem + vol_digest')
         actual_sha = self._file_sha(vs.path)
         chain_ok = self._chain_matches_disk(vs, want)
-        if want != 'sha256:' + actual_sha and not chain_ok:
+        if not chain_ok:
             raise WatchError(
                 'E_STALE',
-                '卷指纹不符；核对的是当前卷字节，不证明回执后未被外部改过；'
-                '单写者前提照旧。拒绝写账态',
+                '卷指纹不符；核对的是 journal 重放出的链指纹，不是当前文件哈希；'
+                '当前文件 sha 仅作比对信息。拒绝写账态',
                 current_digest='sha256:' + actual_sha,
                 current_size=os.path.getsize(vs.path))
         issue = self.gate.sentinel_issue(vs.path)

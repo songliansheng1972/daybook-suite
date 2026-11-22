@@ -87,7 +87,7 @@ timeout=30
 支持边界（续）：
 
 - **窗口 A**：`chmod 444` 之后、账态写入之前被 `kill -9`，重启照常服务，`--verify` 会报红；已落条目由意图账＋卷字节自愈（同 idem 重放 `dup=true`），**只有下一条 append 会重立账态**。窗口 A 没有发出回执，没人手里有与当前卷字节相符的指纹，所以 `repair_state` 只会 `E_STALE`；`repair_state` 只适用于「已有相符回执指纹」的场景。启动时**不自动重立账态**。
-- `repair_state` 核对的是**当前卷字节**（重读卷/重放 journal 的 entry_sha 与链指纹），不证明这卷自回执之后没被外部改过；单写者前提照旧。
+- `repair_state` 只认 **journal 重放出的链指纹**，不是当前文件哈希；`E_STALE` 的 `current_digest` 只是当前文件 sha，供人比对，不是通行证。外部改卷后自己算当前文件 sha 递进来，仍需 `E_STALE`；合法输入只有落条回执里的 `vol_digest` 链值。
 - 老卷前缀：journal 首条 `pre_size > 0` 时，只有该条 `digest_prev` 等于**当前前缀字节的 sha** 才可修（接入前 300 B 未变即可）；前缀被改、或 journal 从半截链开始而没有卷首 D_0，返回 `E_STALE`。`repair_state` 不覆盖 journal 没回溯到的历史。
 - `repair_state` 回执的 `offset`：重启重建回执或没有回执时为 `null`，并带 `offset_reason=no_receipt`；`length` 可能同为 `null`。**`null` 不等于没落条**。
 
