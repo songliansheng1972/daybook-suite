@@ -48,14 +48,42 @@ from watch_proto import (  # noqa: E402
     ok, sha256_hex,
 )
 
+HEAD_BUDGET = 576       # 新卷初始化卷首定长（字节）；老卷既有 411/412 头不迁移
 LEGACY_HEAD = [
     '==== QJ-HEAD-BEGIN · 卷首头派生区 · 勿手改（重刷：python3 工具/刷卷首.py）====',
     '项目：%s　起 %s',
     '最后更新：-（卷尾 #-）　｜　条目头 0（有号 0 · 无号 0）',
-    '号域 #0..#0（唯一 0 · 断 0 · 重 0 组）　｜　卷身 6 行 / 0 B',
+    '号域 #0..#0（唯一 0 · 断 0 · 重 0 组）　｜　卷身 %d 行 / %d B',
     '通读：①卷首 ②传令 --mine 〈我〉 ③决策条 ④近况 ⑤索引（…_条目索引.tsv）',
     '==== QJ-HEAD-END ====',
 ]
+
+
+def _empty_head_bytes(name):
+    """新卷（0 条）的定长卷首：6 行、正好 HEAD_BUDGET 字节。
+    卷身行数/字节按最终字节实测（split('\\n') 口径 / len），不是预算回声。"""
+    date = time.strftime('%Y-%m-%d')
+    nlines = nbytes = 0
+    for _ in range(4):
+        lines = [
+            LEGACY_HEAD[0],
+            LEGACY_HEAD[1] % (name, date),
+            LEGACY_HEAD[2],
+            LEGACY_HEAD[3] % (nlines, nbytes),
+            LEGACY_HEAD[4],
+            LEGACY_HEAD[5],
+        ]
+        base = ('\n'.join(lines) + '\n').encode('utf-8')
+        pad = HEAD_BUDGET - len(base)
+        if pad < 0:
+            raise WatchError('E_INTERNAL',
+                             '空卷卷首 %d B 超预算 %d B' % (len(base), HEAD_BUDGET))
+        blk = ('\n'.join(lines[:-1] + [lines[-1] + '=' * pad]) + '\n').encode('utf-8')
+        got = (len(blk.split(b'\n')), len(blk))
+        if got == (nlines, nbytes) and len(blk) == HEAD_BUDGET:
+            return blk
+        nlines, nbytes = got
+    raise WatchError('E_INTERNAL', '空卷卷首未收敛')
 
 
 # ── 配置与工具 ────────────────────────────────────────────────────────
@@ -954,10 +982,7 @@ class Writer(threading.Thread):
     def _ensure_legacy_head(self, vs):
         if not vs.numbered or os.fstat(vs.fd).st_size > 0:
             return False
-        head = [LEGACY_HEAD[0]] + [
-            LEGACY_HEAD[1] % (vs.name, time.strftime('%Y-%m-%d')),
-        ] + LEGACY_HEAD[2:]
-        data = ('\n'.join(head) + '\n').encode('utf-8')
+        data = _empty_head_bytes(vs.name)
         vs.lr.write(vs.rel, data, mode=safeio.WriteMode.APPEND_CREATE, pad_newline=False)
         vs.head_len = len(data)
         vs.head_sha = sha256_hex(data)

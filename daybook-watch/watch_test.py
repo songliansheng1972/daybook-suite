@@ -696,6 +696,93 @@ def _mutate_head(blk):
     return blk[:-2] + (b'.' if blk[-2:-1] != b'.' else b',') + blk[-1:]
 
 
+def _load_shua():
+    shua_path = os.path.join(os.path.dirname(os.path.dirname(HERE)),
+                             '工具', '刷卷首.py')
+    if not os.path.exists(shua_path):
+        return None
+    spec = importlib.util.spec_from_file_location('qjz_shua_t', shua_path)
+    shua = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shua)
+    return shua
+
+
+LEGACY_TEST_HEAD = [
+    '==== QJ-HEAD-BEGIN · 卷首头派生区 · 勿手改（重刷：python3 工具/刷卷首.py）====',
+    '项目：%s　起 %s',
+    '最后更新：-（卷尾 #-）　｜　条目头 0（有号 0 · 无号 0）',
+    '号域 #0..#0（唯一 0 · 断 0 · 重 0 组）　｜　卷身 6 行 / 0 B',
+    '通读：①卷首 ②传令 --mine 〈我〉 ③决策条 ④近况 ⑤索引（…_条目索引.tsv）',
+    '==== QJ-HEAD-END ====',
+]
+
+
+def seed_legacy_volume(cfg, name='yj', reg_len=None):
+    """值守端启动前铺一卷「老格式」：6 行头（测试卷 411 B）+ 登记，模拟接入前老卷。"""
+    vol = cfg['volumes'][name]['path']
+    lines = [LEGACY_TEST_HEAD[0],
+             LEGACY_TEST_HEAD[1] % (name, '2026-11-22')] + LEGACY_TEST_HEAD[2:]
+    data = ('\n'.join(lines) + '\n').encode('utf-8')
+    with open(vol, 'wb') as f:
+        f.write(data)
+    rec = {'v': 1, 'seq': 1, 'at': '2026-11-22T00:00:00+08:00',
+           'kind': 'head_init', 'vol_size': len(data),
+           'head_len': reg_len if reg_len is not None else len(data),
+           'head_sha': sha256_hex(data),
+           'legacy_block_sha256': None, 'prev': ''}
+    reg = os.path.join(os.path.dirname(vol),
+                       '.%s.卷首头.jsonl' % os.path.basename(vol))
+    with open(reg, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + '\n')
+    return data
+
+
+def last_head_reg(vol):
+    reg = os.path.join(os.path.dirname(vol),
+                       '.%s.卷首头.jsonl' % os.path.basename(vol))
+    last = {}
+    try:
+        with open(reg, encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    last = json.loads(line)
+    except (OSError, ValueError):
+        pass
+    return last
+
+
+def parse_head_numbers(blk):
+    """从 6 行头取：条目头/有号/无号/卷尾/号域/卷身行数/卷身字节。"""
+    lines = blk.decode('utf-8').split('\n')
+    m3 = re.search(r'条目头 (\d+)（有号 (\d+) · 无号 (\d+)）', lines[2])
+    m3b = re.search(r'卷尾 #(-|\d+)', lines[2])
+    m4 = re.search(r'号域 #(\d+)\.\.#(\d+)', lines[3])
+    m4b = re.search(r'卷身 (\d+) 行 / (\d+) B', lines[3])
+
+    def g(m, i=1):
+        return int(m.group(i)) if m else None
+    last = None
+    if m3b and m3b.group(1) != '-':
+        last = int(m3b.group(1))
+    return {'total': g(m3), 'numbered': g(m3, 2), 'unnum': g(m3, 3),
+            'last': last, 'min': g(m4), 'max': g(m4, 2),
+            'lines': g(m4b), 'bytes': g(m4b, 2)}
+
+
+def scan_volume_numbers(vol):
+    """独立扫描：跳过 6 行头，按 `[#N] [时间]` 数条目/号域；卷身按 split/len 实测。"""
+    data = open(vol, 'rb').read()
+    body = data.decode('utf-8').split('\n')[6:]
+    nos = []
+    for ln in body:
+        m = re.match(r'^\[#(\d+)\] \[\d{4}-\d{2}-\d{2} ', ln)
+        if m:
+            nos.append(int(m.group(1)))
+    return {'total': len(nos), 'min': min(nos) if nos else 0,
+            'max': max(nos) if nos else 0,
+            'lines': len(data.split(b'\n')), 'bytes': len(data)}
+
+
 def test_refresh_head():
     """刷新卷首：只支持定长 pwrite；长度变即拒；刷后 append 落点不歪。"""
     gate, gate_path = _real_gate()
@@ -730,7 +817,7 @@ def test_refresh_head():
             code = 'OK'
         except WatchError as exc:
             code, msg = exc.code, exc.message
-        check('登记 411 B、递 100 B ⇒ E_HEAD_LEN、卷字节零改动',
+        check('登记 576 B、递 100 B ⇒ E_HEAD_LEN、卷字节零改动',
               code == 'E_HEAD_LEN' and '登记' in msg
               and open(vol, 'rb').read() == snap_vol
               and open(cfg['journal'], 'rb').read() == snap_j
@@ -793,16 +880,13 @@ def test_refresh_head():
 
 
 def test_refresh_head_legacy_pointer():
-    """老 412 B 头：指路文案固定、长度恒 412；落 0/1/3 条逐字节相同，连刷两次不报 E_HEAD_LEN。"""
+    """老 411 B 头（测试卷）：指路文案固定、长度恒 411；落 0/1/3 条逐字节相同，连刷两次不报 E_HEAD_LEN。"""
     gate, gate_path = _real_gate()
     if gate is None:
         return check('老卷指路头', False, '未找到 %s' % gate_path)
-    shua_path = os.path.join(os.path.dirname(os.path.dirname(HERE)), '工具', '刷卷首.py')
-    if not os.path.exists(shua_path):
-        return check('老卷指路头', False, '未找到 %s' % shua_path)
-    spec = importlib.util.spec_from_file_location('qjz_shua_t', shua_path)
-    shua = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(shua)
+    shua = _load_shua()
+    if shua is None:
+        return check('老卷指路头', False, '未找到 工具/刷卷首.py')
 
     tmp, cfg, cfg_path, ns = make_env()
     p = None
@@ -811,6 +895,7 @@ def test_refresh_head_legacy_pointer():
         cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
         with open(cfg_path, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        seed_legacy_volume(cfg)          # 先铺老格式 411 B 卷 + 登记，再启值守端
         p, log = start_daemon(tmp, cfg_path)
         vol = cfg['volumes']['yj']['path']
 
@@ -862,6 +947,126 @@ def test_refresh_head_legacy_pointer():
               r1.get('head_bytes') == old_len and r2.get('head_bytes') == old_len
               and len(_head_block(vol)) == old_len and ok2 is True,
               (r1, r2, ok2, why2))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_new_head_576():
+    """新卷初始化 576 B：空卷数字实测；落 1/3 条后头与独立扫描一致；连刷两次不报 E_HEAD_LEN。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('新卷 576 头', False, '未找到 %s' % gate_path)
+    shua = _load_shua()
+    if shua is None:
+        return check('新卷 576 头', False, '未找到 工具/刷卷首.py')
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+
+        h0 = _head_block(vol)
+        n0 = parse_head_numbers(h0)
+        s0 = scan_volume_numbers(vol)
+        check('新卷初始头 576 B、6 行',
+              h0 is not None and len(h0) == 576
+              and len(h0.split(b'\n')) == 7, (len(h0) if h0 else None,))
+        check('新卷空卷数字与实测一致（0 条 · #0..#0 · 卷身）',
+              n0['total'] == 0 and n0['numbered'] == 0 and n0['unnum'] == 0
+              and n0['min'] == 0 and n0['max'] == 0
+              and n0['lines'] == s0['lines'] and n0['bytes'] == s0['bytes'],
+              (n0, s0))
+
+        def do_refresh():
+            pl = shua.plan(vol)
+            if pl.get('status') == 'error':
+                raise RuntimeError(pl.get('msg'))
+            if pl.get('status') != 'noop':
+                wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                                'idem': os.urandom(16).hex(),
+                                'head': pl['block'],
+                                'head_len': pl['old_head_len']})
+            return _head_block(vol)
+
+        h = do_refresh()
+        ok0, why0 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))
+        check('新卷刷首后仍 576 B、verify PASS',
+              len(h) == 576 and ok0 is True, (len(h), ok0, why0))
+        for i in range(1, 4):
+            append(ns, 'yj', '报', '新卷%d' % i, '皮特', 'new-%d' % i)
+            h = do_refresh()
+            nh = parse_head_numbers(h)
+            sv = scan_volume_numbers(vol)
+            ok, why = gate.verify(vol, state=gate.read_state(cfg['gate_state']))
+            check('新卷落 %d 条后头与独立扫描一致' % i,
+                  len(h) == 576 and ok is True
+                  and nh['total'] == sv['total'] == i
+                  and nh['numbered'] == i and nh['unnum'] == 0
+                  and nh['min'] == sv['min'] and nh['max'] == sv['max']
+                  and nh['last'] == sv['max']
+                  and nh['lines'] == sv['lines'] and nh['bytes'] == sv['bytes'],
+                  (nh, sv, ok, why))
+
+        base = _head_block(vol)
+        variant = _mutate_head(base)
+        check('新卷连刷两次的两次卷首内容不同', variant != base, len(base))
+        r1 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': base.decode('utf-8'), 'head_len': 576})
+        r2 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': variant.decode('utf-8'), 'head_len': 576})
+        ok2, why2 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))
+        reg = last_head_reg(vol)
+        check('新卷连刷两次（内容不同）不报 E_HEAD_LEN、登记 576',
+              r1.get('head_bytes') == 576 and r2.get('head_bytes') == 576
+              and ok2 is True and reg.get('head_len') == 576,
+              (r1, r2, ok2, why2, reg.get('head_len')))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_head_reg_mismatch():
+    """登记值手改成 576、实际头仍是 411 ⇒ 必须拒（E_HEAD_LEN），零写。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('登记/实际卷首不符', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        seed_legacy_volume(cfg, reg_len=576)     # 登记说 576，实际头 411
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        before = open(vol, 'rb').read()
+        ino = os.stat(vol).st_ino
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': ('X' * 576), 'head_len': 576})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        check('登记 576 / 实际 411 ⇒ E_HEAD_LEN、卷字节与 inode 零改动',
+              code == 'E_HEAD_LEN'
+              and open(vol, 'rb').read() == before
+              and os.stat(vol).st_ino == ino, (code, msg))
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
@@ -2577,6 +2782,8 @@ def main():
     test_repair_retry_same_idem()
     test_refresh_head()
     test_refresh_head_legacy_pointer()
+    test_new_head_576()
+    test_refresh_head_reg_mismatch()
     test_refresh_head_replace()
     test_refresh_head_unknown()
     test_refresh_head_sha()
