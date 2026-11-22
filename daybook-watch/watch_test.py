@@ -531,6 +531,92 @@ def test_repair_stale_external_change():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_repair_old_prefix():
+    """老卷前 300 B 是接入前内容：journal 从 300 开始也能核；改前缀则 E_STALE。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('老卷前缀', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        vol = cfg['volumes']['yj']['path']
+        old = b'OLD-PREFIX-' * 30
+        old = old[:300]
+        with open(vol, 'wb') as f:
+            f.write(old)
+        p, log = start_daemon(tmp, cfg_path)
+        r = append(ns, 'yj', '报', '老卷新条', '皮特', 'old-prefix-entry')
+        rp = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                             'idem': r['idem'], 'vol_digest': r['vol_digest']})
+        st = gate.read_state(cfg['gate_state'])
+        check('老卷前缀 300 B + journal 从 300 起：repair 可用',
+              rp.get('repaired') is True and rp.get('offset') == 300
+              and gate.mode_of(vol) == 0o444
+              and gate.verify(vol, state=st)[0] is True, rp)
+        os.chmod(vol, 0o644)
+        with open(vol, 'r+b') as f:
+            f.seek(0)
+            f.write(b'X' + old[1:])
+        os.chmod(vol, 0o444)
+        st_before = gate.read_state(cfg['gate_state'])
+        try:
+            wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                            'idem': r['idem'], 'vol_digest': r['vol_digest']})
+            code = 'OK'
+        except WatchError as exc:
+            code = exc.code
+        check('老卷前缀被改：repair ⇒ E_STALE，账态不动',
+              code == 'E_STALE'
+              and gate.read_state(cfg['gate_state']) == st_before,
+              code)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair_retry_same_idem():
+    """I/A 交错后同 idem 重试：链重算不能把成功重试误判成两笔。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('同 idem 重试', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        os.chmod(tmp, 0o500)
+        try:
+            append(ns, 'yj', '报', '同 idem', '皮特', 'same-idem-body')
+            first = 'OK'
+        except WatchError as exc:
+            first = exc.code
+        os.chmod(tmp, 0o700)
+        r = append(ns, 'yj', '报', '同 idem', '皮特', 'same-idem-body')
+        rp = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                             'idem': r['idem'], 'vol_digest': r['vol_digest']})
+        ok, why = gate.verify(vol, state=gate.read_state(cfg['gate_state']))
+        check('I/A + 同 idem 成功重试：repair 可用且 verify PASS',
+              first == 'E_GATE_STATE' and rp.get('repaired') is True
+              and ok is True, (first, rp, ok, why))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_client_idem_reuse():
     """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -2040,6 +2126,8 @@ def main():
     test_gate_state_444()
     test_gate_seal_failure_repair()
     test_repair_stale_external_change()
+    test_repair_old_prefix()
+    test_repair_retry_same_idem()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

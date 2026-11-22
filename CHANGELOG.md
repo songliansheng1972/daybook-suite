@@ -52,7 +52,14 @@
   `watch_test.py` 的 `test_repair_stale_external_change`。回执无回执或重启重建时
   `offset=null`，带 `offset_reason=no_receipt`，`null` 不等于没落条。
 - 支持边界已写进 `README.mcp.md`：窗口 A（chmod 444 后、账态写入前 kill -9）重启不自动重立
-  账态，`--verify` 红，靠同 idem 重放/下一条 append/`repair_state` 收尾。
+  账态，`--verify` 红；没有回执指纹，`repair_state` 只会 `E_STALE`，**只有下一条 append**
+  会重立账态。
+- **格 2 补登 2**：`repair_state` 重放 journal 时增加卷首前缀核对——首条 `I` 的
+  `pre_size > 0` 时，必须 `sha256(当前卷[0:pre]) == digest_prev`；否则 `E_STALE`。
+  实测老卷前 300 B + journal 从 300 起：未改前缀 `repaired=true`、`offset=300`、verify PASS；
+  改前缀同长度后 `E_STALE`、账态不动。`I`/`A` 改为按行序把 A 配到前面的 I，同 idem 的
+  成功重试不再被全局中止集合误杀：`I–A–I` 构造 repair 可用且 verify PASS。
+  窗口 A 文档改为「只有下一条 append 会重立账态」。
 - 实跑读数：444 号卷连续 3 条，卷长 472 → 533 → 594 B，账态 `size` 同长、
   `sha256` 同卷、`mode=0o444`，`gate.verify` 逐条 `True`，无哨兵；账态写失败注入
   `E_GATE_STATE` 后卷仍 594 B、账态未变、立即 `verify` 仍 `PASS`；第 4 条后 657 B。

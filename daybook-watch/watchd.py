@@ -1436,7 +1436,6 @@ class Writer(threading.Thread):
         Replay I records against current volume bytes; aborted idem are skipped."""
         if not os.path.exists(self.journal.path):
             return False
-        aborted = set()
         prev = None
         last_end = 0
         try:
@@ -1447,13 +1446,22 @@ class Writer(threading.Thread):
                         recs.append(json.loads(line))
                     except Exception:                 # noqa: BLE001
                         continue
+            # 按行序把 A 配到它前面的 I；同一 idem 的重试不能被全局误杀。
             for rec in recs:
-                if rec.get('t') == 'A' and rec.get('vol') == vs.name and rec.get('idem'):
-                    aborted.add(rec['idem'])
+                if rec.get('t') != 'A' or rec.get('vol') != vs.name:
+                    continue
+                idem = rec.get('idem')
+                for j in range(len(recs) - 1, -1, -1):
+                    cand = recs[j]
+                    if (cand.get('t') == 'I' and cand.get('vol') == vs.name
+                            and cand.get('idem') == idem
+                            and not cand.get('_aborted')):
+                        cand['_aborted'] = True
+                        break
             for rec in recs:
                 if rec.get('vol') != vs.name:
                     continue
-                if rec.get('t') != 'I' or rec.get('idem') in aborted:
+                if rec.get('t') != 'I' or rec.get('_aborted'):
                     continue
                 pre = int(rec.get('pre_size', -1))
                 ln = int(rec.get('len', -1))
@@ -1461,6 +1469,12 @@ class Writer(threading.Thread):
                     return False
                 if prev is None:
                     prev = str(rec.get('digest_prev') or '')
+                    # journal 首条之前不能有未核对的卷前缀：
+                    # 首条 pre_size 处的前缀必须正是这条记录的 D_0。
+                    with open(vs.path, 'rb') as vf:
+                        prefix = vf.read(pre)
+                    if len(prefix) != pre or sha256_hex(prefix) != prev:
+                        return False
                 if str(rec.get('digest_prev') or '') != prev:
                     return False
                 with open(vs.path, 'rb') as vf:
