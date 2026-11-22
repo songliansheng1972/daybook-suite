@@ -28,6 +28,7 @@ import os
 import queue
 import re
 import shutil
+import tempfile
 import signal
 import socket
 import socketserver
@@ -80,6 +81,14 @@ def load_config(path):
         raise WatchError('E_INTERNAL', '配置须给 token 或 token_file')
     if cfg.get('gate_module'):
         cfg['gate_module'] = os.path.abspath(os.path.expanduser(cfg['gate_module']))
+    if cfg.get('gate_state'):
+        gs = os.path.expanduser(str(cfg['gate_state']))
+        if not os.path.isabs(gs):
+            gs = os.path.join(os.path.dirname(os.path.abspath(path)), gs)
+        cfg['gate_state'] = os.path.abspath(gs)
+    if (cfg.get('gate_module') and any(bool(s.get('numbered')) for s in vols.values())
+            and not cfg.get('gate_state')):
+        raise WatchError('E_CONFIG', '号卷 + gate_module 必须配置 gate_state（不许半接线）')
     first_dir = os.path.dirname(next(iter(vols.values()))['path'])
     cfg.setdefault('journal', os.path.join(first_dir, '.值守端.幂等账.jsonl'))
     cfg.setdefault('terminal', os.path.join(first_dir, '.值守端.终态账.jsonl'))
@@ -492,6 +501,13 @@ def repair_config(path, rebuild_term=False):
 
 
 # ── writer ────────────────────────────────────────────────────────────
+class _GateStateFailure(Exception):
+    def __init__(self, message, committed, detail=None):
+        self.committed = bool(committed)
+        self.detail = detail or {}
+        super().__init__(message)
+
+
 class Writer(threading.Thread):
     def __init__(self, cfg):
         super().__init__(name='watchd-writer', daemon=True)
@@ -511,6 +527,7 @@ class Writer(threading.Thread):
         self.term_cut = None       # 终态缓存尾残片待截到该偏移
         self.term_pad_nl = False
         self.gate = None
+        self.gate_state = cfg.get('gate_state')
         self.journal = None
         self.terminal = None
         self.terminal_anchor = None
@@ -1377,6 +1394,8 @@ class Writer(threading.Thread):
             res = self._reserve(req)
         elif op == 'burn':
             res = self._burn(req)
+        elif op == 'repair_state':
+            res = self._repair_state(req)
         else:
             raise WatchError('E_BAD_FRAME', '未知写操作：%s' % op)
         job['result'] = res
@@ -1402,6 +1421,110 @@ class Writer(threading.Thread):
             raise WatchError('E_BAD_FRAME', 'idem 须 16–64 字符 [A-Za-z0-9_-]')
         if not str(req.get('body_sha256') or ''):
             raise WatchError('E_BAD_FRAME', '缺字段 body_sha256')
+
+    def _gate_state_path(self, vs):
+        if self.gate is None or not vs.numbered or not self.gate_state:
+            return None
+        return self.gate_state
+
+    def _seal_and_write_state(self, vs, note):
+        """permit 内先封到 444，再整份覆写账态；temp+fsync+replace+目录 fsync。
+        Seal to 444 inside the permit, then atomically overwrite the state file."""
+        target = self._gate_state_path(vs)
+        if not target:
+            return None
+        sealed = getattr(self.gate, 'SEALED_MODE', None)
+        if sealed is not None:
+            os.chmod(vs.path, int(sealed))
+        d = os.path.dirname(target) or '.'
+        fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(target) + '.watchd.',
+                                   dir=d)
+        os.close(fd)
+        try:
+            self.gate.write_state(vs.path, note=note, state_path=tmp)
+            f = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(f)
+            finally:
+                os.close(f)
+            os.replace(tmp, target)
+            _fsync_dir(d)
+            return target
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+    def _finish_entry(self, vs, intent, payload, rwfd, no, now, numbered_delta,
+                      last_time):
+        """写后自检 + 身份复核 + permit 内封闸写账态；失败时回滚到 pre_size。"""
+        entry_sha = intent['entry_sha256']
+        back = os.pread(rwfd, len(payload), intent['pre_size'])
+        if sha256_hex(back) != entry_sha:
+            vs.fatal_code = 'E_SELFCHECK'
+            vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
+            self._rollback(vs, intent['pre_size'], vs.fatal, intent['idem'], fd=rwfd)
+            raise WatchError('E_SELFCHECK', vs.fatal)
+
+        if self._root_replaced(vs):
+            why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
+            self._rollback(vs, intent['pre_size'], why, intent['idem'], fd=rwfd)
+            vs.fatal_code = 'E_ROOT_REPLACED'
+            vs.fatal = why
+            raise WatchError('E_ROOT_REPLACED', why)
+
+        if self._root_replaced(vs) or self._volume_replaced(vs):
+            why = '账本根/卷在回执发出前被替换：%s' % vs.name
+            self._rollback(vs, intent['pre_size'], why, intent['idem'], fd=rwfd)
+            self._scan(vs)
+            vs.fatal_code = 'E_ROOT_REPLACED'
+            vs.fatal = why
+            raise WatchError('E_ROOT_REPLACED', why)
+
+        if self._gate_state_path(vs):
+            old_last_no = vs.last_no
+            try:
+                self._seal_and_write_state(vs, 'watchd idem=%s' % intent['idem'])
+            except Exception as exc:                  # noqa: BLE001
+                with contextlib.suppress(OSError):
+                    os.chmod(vs.path, int(getattr(self.gate, 'OPEN_MODE', 0o644)))
+                vs.last_no = old_last_no
+                self._rollback(vs, intent['pre_size'],
+                               '账态写失败（未落条）：%s' % exc, intent['idem'],
+                               fd=rwfd)
+                raise _GateStateFailure(
+                    '账态写失败（未落条、账态未变）：%s' % exc, committed=False,
+                    detail={'idem': intent['idem'], 'volume': vs.name,
+                            'error': str(exc)}) from None
+
+        vs.size = intent['pre_size'] + len(payload)
+        vs.total_nl += payload.count(b'\n')
+        vs.total_entries += 1
+        vs.numbered_entries += numbered_delta
+        vs.last_byte_nl = payload.endswith(b'\n')
+        if last_time is not None:
+            vs.last_time = last_time
+        vs.digest = intent['digest_after']
+        if no is not None:
+            vs.min_no = no if vs.min_no == 0 else min(vs.min_no, no)
+            vs.max_no = max(vs.max_no, no)
+            vs.last_no = max(vs.last_no, no)
+
+    def _gate_state_error(self, exc, intent, committed):
+        detail = {
+            'committed': bool(committed),
+            'volume': intent.get('vol'),
+            'idem': intent.get('idem'),
+            'state_path': self.gate_state,
+        }
+        if committed:
+            detail.update({
+                'offset': intent.get('pre_size'),
+                'length': intent.get('len'),
+                'entry_sha256': intent.get('entry_sha256'),
+                'vol_digest': 'sha256:' + intent.get('digest_after', ''),
+            })
+        detail.update(exc.detail or {})
+        return WatchError('E_GATE_STATE', str(exc), **detail)
 
     def _append(self, req):
         vs = self._volume(req)
@@ -1504,13 +1627,33 @@ class Writer(threading.Thread):
         self._journal_append(intent)                  # 第 2 步：先记意图并 fsync
 
         rwfd = None
+        state_written = False
         try:
-            with self._gate_scope(vs, no):            # 第 3 步：写入 + fsync（G1）
-                rwfd = self._open_rw(vs)              # 闸内取写句柄（根 fd + 相对名）
+            with self._gate_scope(vs, no):
+                rwfd = self._open_rw(vs)
                 vs.lr.write(vs.rel, entry, mode=safeio.WriteMode.APPEND_CREATE,
                             pad_newline=False)
+                self._finish_entry(vs, intent, entry, rwfd, no, now,
+                                   1 if vs.numbered else 0, now)
+                state_written = bool(self._gate_state_path(vs))
+        except _GateStateFailure as exc:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise self._gate_state_error(exc, intent, False)
+        except WatchError:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise
         except Exception as exc:                      # noqa: BLE001
-            # 未 ack 的一律退回：有残片就截回 pre，并留修复账；再记废弃意图。
+            if state_written:
+                if rwfd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(rwfd)
+                raise self._gate_state_error(
+                    _GateStateFailure('封闸失败：%s' % exc, True,
+                                      {'error': str(exc)}), intent, True)
             self._rollback(vs, intent['pre_size'], exc, idem, fd=rwfd)
             if rwfd is not None:
                 with contextlib.suppress(OSError):
@@ -1518,50 +1661,10 @@ class Writer(threading.Thread):
             raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
 
         try:
-            # 写后自检：按 offset 读**写窗口里同一个写句柄**，不按路径重开
-            back = os.pread(rwfd, len(entry), intent['pre_size'])
-            if sha256_hex(back) != entry_sha:
-                vs.fatal_code = 'E_SELFCHECK'
-                vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
-                self._rollback(vs, intent['pre_size'], vs.fatal, idem, fd=rwfd)
-                raise WatchError('E_SELFCHECK', vs.fatal)
-
-            # 写后根身份复核：写入期间根被 mv 走 ⇒ 回执若说成功就是假话。
-            # 截回旧 inode 到 pre（旧 inode 一字节未变），再明确报失败。
-            if self._root_replaced(vs):
-                why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
-                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
-                vs.fatal_code = 'E_ROOT_REPLACED'
-                vs.fatal = why
-                raise WatchError('E_ROOT_REPLACED', why)
-
-            # 回执发出前最后一次核对（与构造回执相邻，一次 stat 的量级）：
-            # 核不过就回退，绝不让回执替旧 inode 背书。
-            # Final identity check right before the receipt: never let a receipt vouch for an
-            # inode the caller cannot see.
-            if self._root_replaced(vs) or self._volume_replaced(vs):
-                why = '账本根/卷在回执发出前被替换：%s' % vs.name
-                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
-                self._scan(vs)
-                vs.fatal_code = 'E_ROOT_REPLACED'
-                vs.fatal = why
-                raise WatchError('E_ROOT_REPLACED', why)
-
-            vs.size = intent['pre_size'] + len(entry)
-            vs.total_nl += entry.count(b'\n')
-            vs.total_entries += 1
-            vs.numbered_entries += 1 if vs.numbered else 0
-            vs.last_byte_nl = entry.endswith(b'\n')
-            vs.last_time = now
-            vs.digest = digest_after
-            if no is not None:
-                vs.min_no = no if vs.min_no == 0 else min(vs.min_no, no)
-                vs.max_no = max(vs.max_no, no)
-                vs.last_no = max(vs.last_no, no)
-
             receipt = {
                 'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
                 'no': no, 'line': line, 'line_sha256': head_sha,
+                'offset': intent['pre_size'], 'length': len(entry),
                 'entry_sha256': entry_sha, 'entry_bytes': len(entry),
                 'body_bytes': len(body_b), 'attachment': attachment,
                 'body_sha256': body_sha,
@@ -1580,8 +1683,9 @@ class Writer(threading.Thread):
                                       'at': at})
             return ok(receipt)
         finally:
-            with contextlib.suppress(OSError):
-                os.close(rwfd)
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
 
     def _append_raw(self, req):
         """raw 透传：只写调用方给的整条字节，不拼头、不猜格式、不回条号。
@@ -1642,12 +1746,32 @@ class Writer(threading.Thread):
         self._journal_append(intent)
 
         rwfd = None
+        state_written = False
         try:
             with self._gate_scope(vs, req.get('intent')):
                 rwfd = self._open_rw(vs)
                 vs.lr.write(vs.rel, payload, mode=safeio.WriteMode.APPEND_CREATE,
                             pad_newline=False)
+                self._finish_entry(vs, intent, payload, rwfd, None, None, 0, None)
+                state_written = bool(self._gate_state_path(vs))
+        except _GateStateFailure as exc:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise self._gate_state_error(exc, intent, False)
+        except WatchError:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise
         except Exception as exc:                      # noqa: BLE001
+            if state_written:
+                if rwfd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(rwfd)
+                raise self._gate_state_error(
+                    _GateStateFailure('封闸失败：%s' % exc, True,
+                                      {'error': str(exc)}), intent, True)
             self._rollback(vs, intent['pre_size'], exc, idem, fd=rwfd)
             if rwfd is not None:
                 with contextlib.suppress(OSError):
@@ -1655,31 +1779,6 @@ class Writer(threading.Thread):
             raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
 
         try:
-            back = os.pread(rwfd, len(payload), intent['pre_size'])
-            if sha256_hex(back) != entry_sha:
-                vs.fatal_code = 'E_SELFCHECK'
-                vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
-                self._rollback(vs, intent['pre_size'], vs.fatal, idem, fd=rwfd)
-                raise WatchError('E_SELFCHECK', vs.fatal)
-            if self._root_replaced(vs):
-                why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
-                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
-                vs.fatal_code = 'E_ROOT_REPLACED'
-                vs.fatal = why
-                raise WatchError('E_ROOT_REPLACED', why)
-            if self._root_replaced(vs) or self._volume_replaced(vs):
-                why = '账本根/卷在回执发出前被替换：%s' % vs.name
-                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
-                self._scan(vs)
-                vs.fatal_code = 'E_ROOT_REPLACED'
-                vs.fatal = why
-                raise WatchError('E_ROOT_REPLACED', why)
-
-            vs.size = intent['pre_size'] + len(payload)
-            vs.total_nl += payload.count(b'\n')
-            vs.total_entries += 1
-            vs.last_byte_nl = payload.endswith(b'\n')
-            vs.digest = digest_after
             receipt = {
                 'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
                 'offset': intent['pre_size'], 'length': len(payload),
@@ -1694,8 +1793,61 @@ class Writer(threading.Thread):
             self.idem_sha[(vs.name, idem)] = body_sha
             return ok(receipt)
         finally:
-            with contextlib.suppress(OSError):
-                os.close(rwfd)
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+
+    def _repair_state(self, req):
+        """把账态与闸一起收尾到与卷一致：核 digest、封 444、清残留哨兵、写账态。
+        Finish both state and seal for an already-committed entry; never touch bytes."""
+        vs = self._volume(req)
+        if vs.fatal:
+            raise WatchError(vs.fatal_code, vs.fatal)
+        if not self.gate or not self.gate_state or not vs.numbered:
+            raise WatchError('E_CONFIG', '未接真闸/账态，不能 repair_state')
+        idem = str(req.get('idem') or '')
+        want = str(req.get('vol_digest') or '')
+        cur = 'sha256:' + vs.digest
+        if not idem or not want:
+            raise WatchError('E_BAD_FRAME', 'repair_state 须带 idem + vol_digest')
+        if want != cur:
+            raise WatchError('E_STALE', '卷指纹不符；拒绝写账态', current_digest=cur,
+                             current_size=vs.size)
+        issue = self.gate.sentinel_issue(vs.path)
+        if issue and issue[0] == 'live':
+            raise WatchError('E_BUSY', '开闸哨兵仍在：%s' % issue[1])
+        try:
+            self._seal_and_write_state(vs, 'watchd repair idem=%s' % idem)
+        except Exception as exc:                      # noqa: BLE001
+            raise self._gate_state_error(
+                _GateStateFailure('repair_state 写账态失败：%s' % exc, True,
+                                  {'error': str(exc), 'idem': idem}), {
+                    'vol': vs.name, 'idem': idem, 'pre_size': None, 'len': None,
+                    'entry_sha256': None, 'digest_after': vs.digest,
+                }, True)
+        if issue and issue[0] == 'stale':
+            s = self.gate.read_sentinel(vs.path)
+            if s:
+                self.gate.archive_sentinel(vs.path, s, 'watchd repair_state')
+            self.gate.clear_sentinel(vs.path)
+        good, why = self.gate.verify(vs.path,
+                                     state=self.gate.read_state(self.gate_state))
+        if not good:
+            raise self._gate_state_error(
+                _GateStateFailure('repair_state 后 verify 仍不过：%s' % why, True,
+                                  {'error': why, 'idem': idem}), {
+                    'vol': vs.name, 'idem': idem, 'pre_size': None, 'len': None,
+                    'entry_sha256': None, 'digest_after': vs.digest,
+                }, True)
+        rec = self.receipts.get((vs.name, idem)) or {}
+        return ok({
+            'ok': True, 'v': PROTO_V, 'volume': vs.name, 'idem': idem,
+            'repaired': True,
+            'offset': rec.get('offset'), 'length': rec.get('length',
+                                                           rec.get('entry_bytes')),
+            'entry_sha256': rec.get('entry_sha256'),
+            'vol_digest': cur, 'state_path': self.gate_state,
+        })
 
     def _attachment(self, vs, req, body_b, no, line):
         if len(body_b) <= self.max_body:
@@ -1859,7 +2011,7 @@ def handle_request(app, req):
         raise WatchError('E_UNAUTH', 'token 缺失或错误')
     op = req.get('op')
     w = app.writer
-    if op in ('append', 'append_raw', 'reserve', 'burn'):
+    if op in ('append', 'append_raw', 'reserve', 'burn', 'repair_state'):
         job = {'op': op, 'req': req, 'event': threading.Event(), 'result': None}
         try:
             w.q.put_nowait(job)

@@ -82,6 +82,8 @@ timeout=30
 - raw 调用方必须保证：卷尾无换行时条目以换行开头；否则值守端 `E_BAD_FRAME` 拒写，不替调用方补字节。
 - **单写者前提被破时**：check 读的是内存 `vs.size/last_byte_nl`，到真正写入之间隔着 `_journal_append` 的 fsync；外部同 uid 绕过锁追加／截断会被 `E_SELFCHECK` 拦下，但**同大小就地改尾换行不会触发自检**，新条目头可能静默粘进上一行。单写者不是可选优化，是 raw 换行判断的前提。
 
+值守端自己的 JSON 配置（不是 `daybook.conf`）可配 `gate_module` 与 `gate_state`：`gate_module` 指向真实的 `工具/起居注闸.py`；`gate_state` 指向 `--verify` 读的同一账态文件（默认 `工具/.起居注账态.json`），相对路径按 watchd 配置文件目录解析。有号卷且配了 `gate_module` 却不配 `gate_state`，启动直接 `E_CONFIG`，不许半接线。账态在 permit 内、封 444 之后整份原子覆写；写账态失败回滚到 `pre_size` 并报 `E_GATE_STATE`（未落条），封闸失败保留条目并报 `E_GATE_STATE`（detail 带 offset/length/entry_sha256/vol_digest/idem），用 `repair_state` 幂等收尾。
+
 ## 边界（诚实）
 
 - 查询是**字段＋子串**匹配，不是语义 / 向量检索。

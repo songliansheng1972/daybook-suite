@@ -98,3 +98,10 @@ def refresh_head(socket_path, token_file, volume, budget=None, timeout=30):
     if budget is not None:
         req['budget'] = int(budget)
     return send_request(socket_path, token_file, req, timeout=timeout)
+
+
+def repair_state(socket_path, token_file, volume, idem, vol_digest, timeout=30):
+    return send_request(socket_path, token_file, {
+        'op': 'repair_state', 'volume': volume, 'idem': idem,
+        'vol_digest': vol_digest,
+    }, timeout=timeout)

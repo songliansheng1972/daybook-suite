@@ -28,6 +28,7 @@ EXIT_CODES = {
     'E_BUSY': 75,
     'E_RECOVERING': 75,
     'E_INTERNAL': 6,
+    'E_GATE_STATE': 6,
     'E_VOL_READONLY': 6,
     'E_CHECKSUM': 6,
     'E_ATTACHMENT': 6,

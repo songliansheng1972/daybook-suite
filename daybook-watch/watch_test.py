@@ -44,17 +44,22 @@ def make_env():
     gate = os.path.join(tmp, 'fake_gate.py')
     with open(gate, 'w', encoding='utf-8') as f:
         f.write(
-            'import contextlib, os\n'
+            'import contextlib, io, json, os\n'
             '@contextlib.contextmanager\n'
             'def permit(path, intent=None):\n'
             '    with open(os.path.join(os.path.dirname(__file__), "gate.called"), "a") as g:\n'
             '        g.write("%s\\n" % intent)\n'
-            '    yield\n')
+            '    yield\n'
+            'def write_state(path, note="", state_path=None):\n'
+            '    io.open(state_path, "w", encoding="utf-8").write(\n'
+            '        json.dumps({"path": os.path.realpath(path), "note": note},\n'
+            '                   ensure_ascii=False))\n')
     cfg = {
         'socket': os.path.join(tmp, 'watchd.sock'),
         'token_file': os.path.join(tmp, 'token'),
         'lock_file': os.path.join(tmp, 'extra.lock'),
         'gate_module': gate,
+        'gate_state': os.path.join(tmp, 'gate_state.json'),
         'journal': os.path.join(led, '.值守端.幂等账.jsonl'),
         'repair_journal': os.path.join(led, '.值守端.修复账.jsonl'),
         'max_body': 4096,
@@ -314,6 +319,168 @@ def test_append_raw_no_pad():
             code2 = exc.code
         check('raw 不以换行结尾 ⇒ E_BAD_FRAME 且零写',
               code2 == 'E_BAD_FRAME' and open(vol, 'rb').read() == before2, code2)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _real_gate():
+    path = os.path.abspath(os.path.join(HERE, '..', '..', '工具', '起居注闸.py'))
+    if not os.path.exists(path):
+        return None, path
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('qj_real_gate', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, path
+
+
+def test_gate_state_444():
+    """真闸 444 连续写：账态/卷同长同 sha；账态失败回滚后立即 verify PASS。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('真闸账态测试', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        last = None
+        for i in range(3):
+            last = append(ns, 'yj', '报', '第%d条' % (i + 1), '皮特', 'body-%d' % i)
+            st = gate.read_state(cfg['gate_state'])
+            mode = gate.mode_of(vol)
+            sha = gate.sha256(vol)
+            sz = os.path.getsize(vol)
+            check('真闸第%d条 444/账态同长同 sha' % (i + 1),
+                  mode == 0o444 and st and st.get('size') == sz
+                  and st.get('sha256') == sha and st.get('mode') in (0o444, '0o444'), st)
+            check('真闸第%d条 verify PASS' % (i + 1),
+                  gate.verify(vol, state=st)[0] is True, gate.verify(vol, state=st))
+            check('真闸第%d条 无哨兵' % (i + 1),
+                  gate.sentinel_issue(vol) is None, gate.sentinel_issue(vol))
+        st_before = gate.read_state(cfg['gate_state'])
+        size_before = os.path.getsize(vol)
+        os.chmod(tmp, 0o500)
+        code = msg = ''
+        try:
+            append(ns, 'yj', '报', '账态失败条', '皮特', 'state-fail')
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        os.chmod(tmp, 0o700)
+        st_after = gate.read_state(cfg['gate_state'])
+        check('账态写失败 ⇒ E_GATE_STATE（未落条、账态未变）',
+              code == 'E_GATE_STATE' and '未落条' in msg
+              and os.path.getsize(vol) == size_before
+              and st_after == st_before, (code, msg, os.path.getsize(vol)))
+        check('账态失败回滚后立即 verify PASS',
+              gate.mode_of(vol) == 0o444
+              and gate.verify(vol, state=st_after)[0] is True,
+              gate.verify(vol, state=st_after))
+
+        last = append(ns, 'yj', '报', '第四条', '皮特', 'body-3')
+        st4 = gate.read_state(cfg['gate_state'])
+        digest = last['vol_digest']
+        r1 = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                             'idem': last['idem'], 'vol_digest': digest})
+        r2 = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                             'idem': last['idem'], 'vol_digest': digest})
+        check('repair_state 幂等且封回 444',
+              r1.get('repaired') is True and r2.get('repaired') is True
+              and gate.mode_of(vol) == 0o444
+              and gate.read_state(cfg['gate_state'])['sha256'] == st4['sha256'],
+              (r1, r2))
+        before = gate.sha256(vol)
+        try:
+            wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                            'idem': last['idem'], 'vol_digest': 'sha256:deadbeef'})
+            stale = 'OK'
+        except WatchError as exc:
+            stale = exc.code
+        check('repair_state vol_digest 不符 ⇒ E_STALE 且不动卷/账态',
+              stale == 'E_STALE' and gate.sha256(vol) == before
+              and gate.read_state(cfg['gate_state'])['sha256'] == st4['sha256'],
+              stale)
+        wrapper = (
+            'import sys, importlib.util\n'
+            'spec = importlib.util.spec_from_file_location("qj_cli", %r)\n'
+            'g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n'
+            'g.STATE = %r\n'
+            'sys.argv = ["qj", "--log", %r, "--verify"]\n'
+            'raise SystemExit(g.main())\n' % (gate_path, cfg['gate_state'], vol))
+        cp = subprocess.run([sys.executable, '-c', wrapper], capture_output=True,
+                            text=True, timeout=60)
+        out = (cp.stdout or '') + (cp.stderr or '')
+        check('真闸 --verify rc=0 且原话为账态一致',
+              cp.returncode == 0 and '✔' in out and '账态' in out, out.strip())
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_gate_seal_failure_repair():
+    """封闸失败：条目保留、账态已写、回 E_GATE_STATE；repair_state 收尾后 verify PASS。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('真闸封闸失败重放', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        wrapper = os.path.join(tmp, 'seal_fail_gate.py')
+        with open(wrapper, 'w', encoding='utf-8') as f:
+            f.write(
+                'import contextlib, importlib.util, os\n'
+                'spec = importlib.util.spec_from_file_location("qj_seal", %r)\n'
+                'g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n'
+                'SEALED_MODE = g.SEALED_MODE; OPEN_MODE = g.OPEN_MODE\n'
+                'write_state = g.write_state; read_state = g.read_state; verify = g.verify\n'
+                'sentinel_issue = g.sentinel_issue; read_sentinel = g.read_sentinel\n'
+                'archive_sentinel = g.archive_sentinel; clear_sentinel = g.clear_sentinel\n'
+                'sha256 = g.sha256; mode_of = g.mode_of\n'
+                '@contextlib.contextmanager\n'
+                'def permit(path, intent=None):\n'
+                '    with g.permit(path, intent=intent):\n'
+                '        yield\n'
+                '    os.chmod(path, 0o644)\n'
+                '    raise RuntimeError("seal-fail-injected")\n' % gate_path)
+        cfg['gate_module'] = wrapper
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        before = open(vol, 'rb').read()
+        code = msg = ''
+        detail = {}
+        try:
+            append(ns, 'yj', '报', '封闸失败条', '皮特', 'seal-fail')
+            code = 'OK'
+        except WatchError as exc:
+            code, msg, detail = exc.code, exc.message, exc.detail
+        after = open(vol, 'rb').read()
+        check('封闸失败 ⇒ E_GATE_STATE(committed=true) 且条目保留',
+              code == 'E_GATE_STATE' and detail.get('committed') is True
+              and len(after) > len(before) and detail.get('offset') == len(before)
+              and detail.get('length') == len(after) - len(before)
+              and detail.get('idem') and detail.get('vol_digest'), detail)
+        r = wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                            'idem': detail['idem'],
+                            'vol_digest': detail['vol_digest']})
+        check('repair_state 收尾封闸后 verify PASS',
+              r.get('repaired') is True and gate.mode_of(vol) == 0o444
+              and gate.verify(vol, state=gate.read_state(cfg['gate_state']))[0] is True
+              and open(vol, 'rb').read() == after, r)
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
@@ -1828,6 +1995,8 @@ def main():
     test_root_swap()
     test_append_raw()
     test_append_raw_no_pad()
+    test_gate_state_444()
+    test_gate_seal_failure_repair()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

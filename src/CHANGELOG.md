@@ -25,6 +25,30 @@
   跳过 18 项不计入）；盒内 guard 0 红（变异 8/8 杀死）；`pack.py` 3 包、
   `pack_pypi.py` 三包逐一 `--verify` 全同；path_leak 275 件 0 命中。
 
+## Unreleased · 值守端接入（格 2：闸账态）
+
+- watchd 新增 `gate_module` / `gate_state` 接线；`gate_state` 按配置文件目录解析，号卷 + 真闸
+  缺 `gate_state` 拒启 `E_CONFIG`。外部 `工具/起居注闸.py` 零行改动，复用
+  `permit(path, sealed=..., strict=True, intent=None)` 与
+  `write_state(path, note='', state_path=None)`。
+- 顺序：permit 内写卷 + fsync → 自检/更新 vs → chmod 444 → `write_state`（tmp + fsync +
+  `os.replace` + 目录 fsync）→ permit 退出封闸/清哨兵 → 回执。这样封闸后不再存在
+  “账态旧、卷已长”的可见窗口。
+- 失败两级：账态写失败在 permit 内恢复可写、回滚到 `pre_size`，再报
+  `E_GATE_STATE`（未落条、账态未变）；封闸失败保留条目与账态，报
+  `E_GATE_STATE` + `detail(offset/length/entry_sha256/vol_digest/idem)`。
+  `repair_state` 核 `vol_digest`、封 444、清残留哨兵、写账态，幂等；不符 `E_STALE`，
+  不碰卷字节。
+- 实跑读数：444 号卷连续 3 条，卷长 472 → 533 → 594 B，账态 `size` 同长、
+  `sha256` 同卷、`mode=0o444`，`gate.verify` 逐条 `True`，无哨兵；账态写失败注入
+  `E_GATE_STATE` 后卷仍 594 B、账态未变、立即 `verify` 仍 `PASS`；第 4 条后 657 B。
+  封闸失败注入返回 `committed=true`、`offset=411`、`length=72`，`repair_state` 后
+  `mode=0o444` 且 `verify PASS`。`--verify` rc=0，原话
+  `✔ 账态一致（sha 130704c60deb… ／ 0o444 ／ 657 字节 ＠2026-11-22 13:24:11）`。
+- 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红 / 688 项
+  （PASS 688；跳过 18 项不计入）；盒内 guard 0 红（8/8 杀死）；`pack.py` 3 包、
+  `pack_pypi.py` 三包逐一 `--verify` 全同；path_leak 275 件 0 命中；watch_test 全部通过。
+
 ## v4.0.6 · 2026-11-18
 
 ### 定版（2026-11-18）：4.0.6 发布读数
