@@ -489,6 +489,48 @@ def test_gate_seal_failure_repair():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_repair_stale_external_change():
+    """外部改卷后再拿旧回执 repair：必须 E_STALE，不能把外部改动洗白。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('repair_state 抗洗白', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        r = append(ns, 'yj', '报', '原条', '皮特', 'original')
+        st_before = gate.read_state(cfg['gate_state'])
+        os.chmod(vol, 0o644)
+        with open(vol, 'ab') as f:
+            f.write(b'EXTERNAL-APPEND\n')
+        os.chmod(vol, 0o444)
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'repair_state', 'volume': 'yj',
+                            'idem': r['idem'], 'vol_digest': r['vol_digest']})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        st_after = gate.read_state(cfg['gate_state'])
+        ok, why = gate.verify(vol, state=st_after)
+        check('外部改卷 + 旧 vol_digest ⇒ E_STALE，账态不动',
+              code == 'E_STALE' and '当前卷字节' in msg
+              and st_after == st_before, (code, msg, st_after))
+        check('洗白构造后 verify 仍红',
+              ok is False, (ok, why))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_client_idem_reuse():
     """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -1997,6 +2039,7 @@ def main():
     test_append_raw_no_pad()
     test_gate_state_444()
     test_gate_seal_failure_repair()
+    test_repair_stale_external_change()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

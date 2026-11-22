@@ -84,6 +84,12 @@ timeout=30
 
 值守端自己的 JSON 配置（不是 `daybook.conf`）可配 `gate_module` 与 `gate_state`：`gate_module` 指向真实的 `工具/起居注闸.py`；`gate_state` 指向 `--verify` 读的同一账态文件（默认 `工具/.起居注账态.json`），相对路径按 watchd 配置文件目录解析。有号卷且配了 `gate_module` 却不配 `gate_state`，启动直接 `E_CONFIG`，不许半接线。账态在 permit 内、封 444 之后整份原子覆写；写账态失败回滚到 `pre_size` 并报 `E_GATE_STATE`（未落条），封闸失败保留条目并报 `E_GATE_STATE`（detail 带 offset/length/entry_sha256/vol_digest/idem），用 `repair_state` 幂等收尾。
 
+支持边界（续）：
+
+- **窗口 A**：`chmod 444` 之后、账态写入之前被 `kill -9`，重启照常服务，`--verify` 会报红；已落条目由意图账＋卷字节自愈（同 idem 重放 `dup=true`），下一条 append 或多跑一次 `repair_state` 才重立账态。启动时**不自动重立账态**。
+- `repair_state` 核对的是**当前卷字节**（重读卷/重放 journal 的 entry_sha 与链指纹），不证明这卷自回执之后没被外部改过；单写者前提照旧。
+- `repair_state` 回执的 `offset`：重启重建回执或没有回执时为 `null`，并带 `offset_reason=no_receipt`；`length` 可能同为 `null`。**`null` 不等于没落条**。
+
 ## 边界（诚实）
 
 - 查询是**字段＋子串**匹配，不是语义 / 向量检索。

@@ -1427,6 +1427,62 @@ class Writer(threading.Thread):
             return None
         return self.gate_state
 
+    def _file_sha(self, path):
+        with open(path, 'rb') as f:
+            return sha256_hex(f.read())
+
+    def _chain_matches_disk(self, vs, want):
+        """从 journal 重放 I 记录，按当前卷字节逐条核 entry_sha，再算链指纹。
+        Replay I records against current volume bytes; aborted idem are skipped."""
+        if not os.path.exists(self.journal.path):
+            return False
+        aborted = set()
+        prev = None
+        last_end = 0
+        try:
+            recs = []
+            with open(self.journal.path, 'r', encoding='utf-8') as jf:
+                for line in jf:
+                    try:
+                        recs.append(json.loads(line))
+                    except Exception:                 # noqa: BLE001
+                        continue
+            for rec in recs:
+                if rec.get('t') == 'A' and rec.get('vol') == vs.name and rec.get('idem'):
+                    aborted.add(rec['idem'])
+            for rec in recs:
+                if rec.get('vol') != vs.name:
+                    continue
+                if rec.get('t') != 'I' or rec.get('idem') in aborted:
+                    continue
+                pre = int(rec.get('pre_size', -1))
+                ln = int(rec.get('len', -1))
+                if pre < 0 or ln < 0:
+                    return False
+                if prev is None:
+                    prev = str(rec.get('digest_prev') or '')
+                if str(rec.get('digest_prev') or '') != prev:
+                    return False
+                with open(vs.path, 'rb') as vf:
+                    vf.seek(pre)
+                    seg = vf.read(ln)
+                if len(seg) != ln or sha256_hex(seg) != rec.get('entry_sha256'):
+                    return False
+                calc = chain_digest(prev, rec['entry_sha256'])
+                if calc != rec.get('digest_after'):
+                    return False
+                prev = calc
+                last_end = pre + ln
+        except OSError:
+            return False
+        try:
+            actual_size = os.path.getsize(vs.path)
+        except OSError:
+            return False
+        return (prev is not None
+                and 'sha256:' + prev == want
+                and last_end == actual_size)
+
     def _seal_and_write_state(self, vs, note):
         """permit 内先封到 444，再整份覆写账态；temp+fsync+replace+目录 fsync。
         Seal to 444 inside the permit, then atomically overwrite the state file."""
@@ -1807,12 +1863,17 @@ class Writer(threading.Thread):
             raise WatchError('E_CONFIG', '未接真闸/账态，不能 repair_state')
         idem = str(req.get('idem') or '')
         want = str(req.get('vol_digest') or '')
-        cur = 'sha256:' + vs.digest
         if not idem or not want:
             raise WatchError('E_BAD_FRAME', 'repair_state 须带 idem + vol_digest')
-        if want != cur:
-            raise WatchError('E_STALE', '卷指纹不符；拒绝写账态', current_digest=cur,
-                             current_size=vs.size)
+        actual_sha = self._file_sha(vs.path)
+        chain_ok = self._chain_matches_disk(vs, want)
+        if want != 'sha256:' + actual_sha and not chain_ok:
+            raise WatchError(
+                'E_STALE',
+                '卷指纹不符；核对的是当前卷字节，不证明回执后未被外部改过；'
+                '单写者前提照旧。拒绝写账态',
+                current_digest='sha256:' + actual_sha,
+                current_size=os.path.getsize(vs.path))
         issue = self.gate.sentinel_issue(vs.path)
         if issue and issue[0] == 'live':
             raise WatchError('E_BUSY', '开闸哨兵仍在：%s' % issue[1])
@@ -1840,13 +1901,16 @@ class Writer(threading.Thread):
                     'entry_sha256': None, 'digest_after': vs.digest,
                 }, True)
         rec = self.receipts.get((vs.name, idem)) or {}
+        off = rec.get('offset')
         return ok({
             'ok': True, 'v': PROTO_V, 'volume': vs.name, 'idem': idem,
             'repaired': True,
-            'offset': rec.get('offset'), 'length': rec.get('length',
-                                                           rec.get('entry_bytes')),
+            'offset': off,
+            'length': rec.get('length', rec.get('entry_bytes')),
             'entry_sha256': rec.get('entry_sha256'),
-            'vol_digest': cur, 'state_path': self.gate_state,
+            'vol_digest': want, 'vol_sha256': 'sha256:' + actual_sha,
+            'state_path': self.gate_state,
+            'offset_reason': None if off is not None else 'no_receipt',
         })
 
     def _attachment(self, vs, req, body_b, no, line):

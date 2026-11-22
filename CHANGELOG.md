@@ -46,12 +46,19 @@
   `E_GATE_STATE` + `detail(offset/length/entry_sha256/vol_digest/idem)`。
   `repair_state` 核 `vol_digest`、封 444、清残留哨兵、写账态，幂等；不符 `E_STALE`，
   不碰卷字节。
+- **格 2 补登**：`repair_state` 的 `vol_digest` 不再用内存 `vs.digest`；改为重读当前卷，
+  按 journal 的 `I` 记录逐条核 `entry_sha256`、重算链指纹，并核最后一条 end == 当前卷长。
+  外部追加/改字节后带旧回执来调，返回 `E_STALE`，账态/闸/卷零改动；构造用例见
+  `watch_test.py` 的 `test_repair_stale_external_change`。回执无回执或重启重建时
+  `offset=null`，带 `offset_reason=no_receipt`，`null` 不等于没落条。
+- 支持边界已写进 `README.mcp.md`：窗口 A（chmod 444 后、账态写入前 kill -9）重启不自动重立
+  账态，`--verify` 红，靠同 idem 重放/下一条 append/`repair_state` 收尾。
 - 实跑读数：444 号卷连续 3 条，卷长 472 → 533 → 594 B，账态 `size` 同长、
   `sha256` 同卷、`mode=0o444`，`gate.verify` 逐条 `True`，无哨兵；账态写失败注入
   `E_GATE_STATE` 后卷仍 594 B、账态未变、立即 `verify` 仍 `PASS`；第 4 条后 657 B。
   封闸失败注入返回 `committed=true`、`offset=411`、`length=72`，`repair_state` 后
   `mode=0o444` 且 `verify PASS`。`--verify` rc=0，原话
-  `✔ 账态一致（sha 130704c60deb… ／ 0o444 ／ 657 字节 ＠2026-11-22 13:24:11）`。
+  `✔ 账态一致（sha 192806701a2e… ／ 0o444 ／ 657 字节 ＠2026-11-22 13:46:49）`。
 - 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红 / 688 项
   （PASS 688；跳过 18 项不计入）；盒内 guard 0 红（8/8 杀死）；`pack.py` 3 包、
   `pack_pypi.py` 三包逐一 `--verify` 全同；path_leak 275 件 0 命中；watch_test 全部通过。
