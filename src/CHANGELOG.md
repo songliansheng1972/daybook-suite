@@ -126,6 +126,49 @@
   `pack.py --verify` 3 包、`pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中；
   watch_test 全部通过。
 
+## Unreleased · 值守端接入（格 4a：`落条.py` 客户端模式）
+
+- `落条.py` 读 `daybook.conf` 的 `[watch]`：`socket` 非空 ⇒ 客户端模式（`--conf` 可覆盖路径）。
+  先 `stat` 核 `realpath(--log) == stat.path` 且 `numbered=True`，再 `append`；无 `[watch]` 或
+  `socket` 为空 ⇒ 原本地直写路径一行不改。
+- 客户端模式 fail closed：连接失败/超时/`E_GATE_STATE` 全部非零退出，**没有**
+  `except WatchError: 走本地` 的回落分支。`--ticket` 本版明确报错
+  「本版客户端模式尚未接入票簿，请等 4b 或删 `[watch].socket`」（退 2），不静默忽略。
+- 不写本地票簿镜像；权威只有值守端 journal 的 T/B/U。复用同仓
+  `daybook-suite/daybook-watch/watch_client.py`（找不到 ⇒ 退 2），不新增第四份协议实现。
+- `idem = sha256(body)`（标记拼进正文后算）；同文重落沿用原 idem，故意再落需显式 `--idem`。
+  在 `append` 前写 `.<账名>.落条在途.json`；成功后删，超时/丢回执保留。
+- 回读自检不信任回执：按 `offset/length` 读本地字节，sha256 必须等于 `entry_sha256`；首行
+  号/时间/类/题/作者/致逐项核对；正文块与本次 body **逐字节相等（不做换行归一）**；全档
+  `[#N]` 恰一次。通过后追加 `.<账名>.落条回执.jsonl`（含 offset/length/entry_sha256/
+  vol_digest/vol_digest_prev/body_sha256/dup）。
+- `E_GATE_STATE committed=true`：条目已落、闸态未封；在途凭证保留并标 `gate_pending=true`，
+  不删除；退 1 并打印 idem/offset/length/entry_sha256/vol_digest，待 `repair_state` 收尾。
+- 卷首头边界：客户端只支持定长 `refresh_head`；`刷卷首.plan()` 派生头长度 ≠ 登记长度时
+  **明确跳过并打印**（如登记 412 B、派生 576 B），不做整档替换。`刷卷首.py` 在
+  `[watch].socket` 非空时**直接拒绝执行（退 2）**，报文说明「值守端已启用，卷首刷新须走
+  值守端；本版客户端模式尚不支持变长刷头（登记 412 B / 派生 576 B），需先停机迁移」。
+  原因是自动钩子会调它，而整档重写 + `os.replace` 会换 inode，与值守端持有的 fd 冲突；
+  `[watch]` 缺省时行为不变。
+- **支持边界（实话）**：客户端模式仅当派生头长度与登记长度**相等**时才发 `refresh_head`；
+  长度不等（如登记 412 B、派生 576 B）跳过并打印，不整档替换。因此接线到既有 412 B 老卷时，
+  卷首头数字会停在接入前；读数以正文与索引为准，`--verify` 不覆盖卷首。老 412 B 头迁移到
+  576 B 另立 4c：停机、备份、整档重写、验 sha、更新账态、重启核对。
+- 实测读数：① 无值守端 ⇒ `rc=3`，卷字节零改动；② 正常落条 ⇒ `rc=0`、回读自检通过、
+  回执痕迹 1 行、`--verify` PASS；③ 丢 append 回执 ⇒ `rc=3` 且保留在途凭证，原 idem 重试
+  `rc=0`、`dup=true`、卷长不变、凭证删除、痕迹 1 行；④ 封闸失败 ⇒ `rc=1`、凭证保留且
+  `gate_pending=true`。另测客户端 `--ticket 7` ⇒ `rc=2`、卷不变；`committed=false`（账态写
+  失败）⇒ `rc=3`，卷 412 B 未变、凭证保留，报文仍是「值守端拒绝：E_GATE_STATE…」。
+- 刷卷首拒执行读数：⑤ `[watch].socket` 非空 ⇒ `刷卷首.py` `rc=2`，卷字节与 inode 均不变，
+  报文「值守端已启用，卷首刷新须走值守端；本版客户端模式尚不支持变长刷头（登记 412 B /
+  派生 576 B），需先停机迁移」；⑥ 同一 socket 配置下走 `watch_qijuzhu.refresh_head()` 路径
+  ⇒ 返回空、卷字节与 inode 均不变，**没有落到 `os.replace`**；⑦ socket 缺省 ⇒ 照旧 `rc=0`，
+  实测头 490 B → 576 B、`卷首头·rewrite`、末 #3/条目头 3/号域 #1..#3。
+- `legacy_block_sha256` 目前全树无读取点（旧唯一读取点已由 `head_sha` 取代），暂留作历史
+  记录，日后清理另议。
+- `daybook-watch/` 不在源树 guard 扫描面内；本笔未扩面，`工具/` 也不进三个盒
+  （三盒代码 0 改动；`README.mcp.md`/CHANGELOG 文档随 pack 同步）。
+
 ## v4.0.6 · 2026-11-18
 
 ### 定版（2026-11-18）：4.0.6 发布读数

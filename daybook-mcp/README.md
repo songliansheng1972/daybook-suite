@@ -92,7 +92,8 @@ timeout=30
 - `refresh_head` 与 append 共用同一 permit 窗口：写前开闸、写后 fsync、封 444、账态在 permit 内封 444 之后原子写。账态写失败回滚卷首并报 `E_GATE_STATE`（未提交）；封闸失败保留字节与账态并报 `E_GATE_STATE`（已提交，用 `repair_state` 收尾）。成功的刷首会向 journal 追加 `H` 检查点（刷首后整卷 sha），`repair_state` 重放链时据此重锚；`H` 同样不解析卷首内容。
 - **只支持定长覆写，不支持整档替换**：`工具/刷卷首.py` 的「临时件 + `os.replace`」会换掉 inode；watchd 持有原 inode 的 fd，写前写后都核 `(dev, ino)`。路径已指向别的 inode ⇒ **`E_VOL_REPLACED`**（与 `E_ROOT_REPLACED` 对称，表示有人在值守端背后整档换过、需人工介入，不是权限问题），且不向旧 inode 写任何字节。变长整档替换一律拒绝。
 - **`刷卷首.py` 的边界**：`[watch].socket` 非空时它**直接拒绝执行（退 2）**，报文说明「值守端已启用，卷首刷新须走值守端；本版客户端模式尚不支持变长刷头（登记 412 B / 派生 576 B），需先停机迁移」。原因是自动钩子会调它，而它走「整档重写 + `os.replace`」会换 inode，与值守端持有的 fd 冲突；`[watch]` 缺省时行为不变。
-- **客户端模式卷首头**：`落条.py` 在 `[watch].socket` 非空时走值守端，**不更新卷首头**；头里的数字停在接入前。读数以正文与索引为准；`--verify` 只核账态，**不覆盖卷首**。老 412 B 头迁移到 576 B 另立 4c，需停机、备份、整档重写、验 sha、更新账态、重启核对。
+- **客户端模式卷首头**：仅当派生头长度与登记长度**相等**时才发 `refresh_head`；长度不等（如登记 412 B、派生 576 B）跳过并打印，不整档替换。
+- 因此接线到既有 412 B 老卷时，卷首头数字会停在接入前；读数以正文与索引为准，`--verify` 不覆盖卷首。老 412 B 头迁移到 576 B 另立 4c，需停机、备份、整档重写、验 sha、更新账态、重启核对。
 - **guard 扫描面**：`daybook-watch/` 不在源树 guard 的 `BASE`（盒内是 `daybook/`）内；watchd 的写路径（含新增 `.<卷名>.卷首头.jsonl`）靠 `watch_test` 与人工复核把关。**`guard 0 红` 不等于「watchd 无未登记写路径」**。
 - `repair_state` 的合法输入是 **journal 重放出的链值**：必须等于 `_chain_matches_disk` 按 journal 的 `digest_prev/entry_sha256` 重算出的末链。正常来自落条回执的 `vol_digest`；窗口 A 取自 journal 末条 `digest_after`。`E_STALE` 的 `current_digest` 只是当前文件 sha，供人比对，不是通行证；外部改卷后自己算当前文件 sha 递进来，仍需 `E_STALE`。
 - `repair_state` 核对的是**当前卷字节 + journal 链条是否自洽**，不证明回执之后没被外部改过；**journal 与卷一起被改也会自洽通过**。单写者前提照旧；`repair_state` **不是防篡改机制**，只保证账态与当前卷字节、journal 链条自洽。
