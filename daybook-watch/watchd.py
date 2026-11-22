@@ -1597,6 +1597,10 @@ class Writer(threading.Thread):
         body_sha = sha256_hex(entry_b)
         if req['body_sha256'] != body_sha:
             raise WatchError('E_CHECKSUM', 'body_sha256 不符')
+        if vs.size > 0 and not vs.last_byte_nl and not entry_b.startswith(b'\n'):
+            raise WatchError(
+                'E_BAD_FRAME',
+                '卷尾无换行，raw 条目须以换行开头（补换行归调用方）；本次零写')
         dup = self.receipts.get((vs.name, idem))
         if dup:
             seen = dup.get('body_sha256') or self.idem_sha.get((vs.name, idem))

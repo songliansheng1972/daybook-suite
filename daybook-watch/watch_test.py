@@ -277,6 +277,22 @@ def test_append_raw_no_pad():
         with open(vol, 'wb') as f:
             f.write(residue)
         p, log = start_daemon(tmp, cfg_path)
+        before = open(vol, 'rb').read()
+        jbefore = os.path.getsize(cfg['journal']) if os.path.exists(cfg['journal']) else 0
+        bad = '[2026-11-22 10:01] [报] [raw] [皮特] no-leading-newline\n\n'
+        msg = ''
+        try:
+            wc.request(ns, {'op': 'append_raw', 'idem': sha256_hex(bad), 'volume': 'demo',
+                            'entry': bad, 'body_sha256': sha256_hex(bad)})
+            code = 'OK'
+        except WatchError as exc:
+            code = exc.code
+            msg = exc.message
+        jafter = os.path.getsize(cfg['journal']) if os.path.exists(cfg['journal']) else 0
+        check('raw 卷尾无换行 + 未补 ⇒ E_BAD_FRAME、零写、无 journal',
+              code == 'E_BAD_FRAME' and '卷尾无换行' in msg
+              and open(vol, 'rb').read() == before and jafter == jbefore,
+              (code, msg, jafter - jbefore))
         entry = '\n[2026-11-22 10:02] [报] [raw] [皮特] no-double-pad\n\n'
         h = sha256_hex(entry)
         r = wc.request(ns, {'op': 'append_raw', 'idem': h, 'volume': 'demo',
@@ -288,16 +304,16 @@ def test_append_raw_no_pad():
         check('raw 残渣场景 offset/length 对得上',
               r.get('offset') == len(residue)
               and r.get('length') == len(entry.encode('utf-8')), r)
-        before = open(vol, 'rb').read()
-        bad = '[2026-11-22 10:03] [报] [raw] [皮特] no-tail-newline'
+        before2 = open(vol, 'rb').read()
+        bad2 = '[2026-11-22 10:03] [报] [raw] [皮特] no-tail-newline'
         try:
-            wc.request(ns, {'op': 'append_raw', 'idem': sha256_hex(bad), 'volume': 'demo',
-                            'entry': bad, 'body_sha256': sha256_hex(bad)})
-            code = 'OK'
+            wc.request(ns, {'op': 'append_raw', 'idem': sha256_hex(bad2), 'volume': 'demo',
+                            'entry': bad2, 'body_sha256': sha256_hex(bad2)})
+            code2 = 'OK'
         except WatchError as exc:
-            code = exc.code
+            code2 = exc.code
         check('raw 不以换行结尾 ⇒ E_BAD_FRAME 且零写',
-              code == 'E_BAD_FRAME' and open(vol, 'rb').read() == before, code)
+              code2 == 'E_BAD_FRAME' and open(vol, 'rb').read() == before2, code2)
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
