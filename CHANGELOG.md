@@ -93,11 +93,14 @@
 
 - 新增 `op='refresh_head'`：请求带 `head`（新卷首字节）与 `head_len`，值守端在 offset 0 做
   **定长原位覆写**，只写字节、不解析卷首语义。`head_len` 必须**严格等于值守端自己登记的
-  卷首长度**（元数据 `.<卷名>.卷首头.jsonl` 里的 `head_len`），且 `head` 的字节数等于该值；
-  不等 ⇒ `E_HEAD_LEN`，卷／journal／账态／闸态零改动。
-- **老卷边界**：元数据里没有 `head_len` 登记的卷（接入值守端之前就有内容、卷首不是它写的）
-  一律拒绝，返回 `E_HEAD_UNKNOWN`「该卷卷首长度未登记，刷新卷首需先由人确认长度」。
-  **本格只支持值守端自己初始化过的卷**；不为了能用而退化成 `<=`，也不解析卷首推断长度。
+  卷首长度**，`head` 字节数等于该值，且当前卷首前 `head_len` 字节 sha256 必须等于登记的
+  `head_sha`（元数据 `.<卷名>.卷首头.jsonl`）；不等 ⇒ `E_HEAD_LEN`，卷／journal／账态／闸态
+  零改动。每次刷首成功后由 `refresh_head` 自己按新卷首重算并重写 `head_sha`，不依赖
+  `legacy_block_sha256`、不依赖 QJ 标记（`legacy_block_sha256` 语义不变）。
+- **老卷边界**：元数据里没有 `head_len`/`head_sha` 登记的卷（接入值守端之前就有内容、卷首
+  不是它写的）一律拒绝，返回 `E_HEAD_UNKNOWN`「该卷卷首长度/指纹未登记，刷新卷首需先由人
+  确认长度」。**本格只支持值守端自己初始化过的卷**；不为了能用而退化成 `<=`，也不解析卷首
+  推断长度。
 - 与 append 共用同一 permit 窗口：写前开闸、写后 fsync、封 444、账态在 permit 内封 444 之后
   原子写。账态写失败回滚卷首到原字节并报 `E_GATE_STATE`（未提交）；封闸失败保留字节与账态并报
   `E_GATE_STATE`（已提交，用 `repair_state` 收尾）。
@@ -105,6 +108,9 @@
   inode；watchd 持有原 inode 的 fd，写前写后都核 `(dev, ino)`。路径已指向别的 inode ⇒
   **`E_VOL_REPLACED`**（与 `E_ROOT_REPLACED` 对称，表示有人在值守端背后整档换过、需人工
   介入，不是权限问题），且不向旧 inode 写任何字节。变长整档替换一律拒绝。
+- **guard 扫描面**：`daybook-watch/` 不在源树 guard 的 `BASE`（盒内是 `daybook/`）内，watchd
+  的写路径（含新增 `.<卷名>.卷首头.jsonl`）靠 `watch_test` 与人工复核把关；**`guard 0 红`
+  不等于「watchd 无未登记写路径」**。
 - 成功的刷首向 journal 追加 `H` 检查点（刷首后整卷 sha、head sha、size），`repair_state`
   重放链时据此把链基重锚到刷首后的卷；`H` 不解析卷首内容。
 - 客户端签名改为 `refresh_head(socket_path, token_file, volume, head, head_len, idem)`，
@@ -115,12 +121,17 @@
   `sha` = 实际卷 sha、`size=482`、`mode=0o444`、`--verify` PASS；③ 刷首后立刻 append ⇒
   `offset=482`、卷 552 B、`--verify` 仍 PASS；④ 临时件 + `os.replace` 换 inode ⇒
   `E_VOL_REPLACED`「卷 yj 的文件已被替换」，旧 inode 字节、path 字节、账态均未动；
-  ⑤ 卷首未登记的旧卷 ⇒ `E_HEAD_UNKNOWN`「该卷卷首长度未登记，刷新卷首需先由人确认长度」，
-  卷字节零改动。另补：刷首账态写失败 ⇒ `E_GATE_STATE`「卷首已回滚、账态未变」，回滚后
-  `--verify` PASS。
+  ⑤ 卷首未登记的旧卷 ⇒ `E_HEAD_UNKNOWN`「该卷卷首长度/指纹未登记，刷新卷首需先由人确认
+  长度」，卷字节零改动；⑥ 非 QJ 内容 A 刷首后再刷 B ⇒ 两次都成功，登记 `head_sha` 依次
+  `40aa257d…` → `43d8dd84…`，两次 `--verify` 均 PASS，之后 append 正常；⑦ 刷首成功后外部
+  改卷首一字节 ⇒ 再刷 `E_HEAD_LEN`「当前卷首与登记的卷首指纹不符（可能被外部改过）；零写」，
+  卷字节未动；⑧ 真拒启（中段坏行 `E_JOURNAL_CORRUPT`）⇒ 登记文件 (size/mtime_ns/sha) 不变、
+  ledger 目录无新增/改动文件；删掉登记文件再拒启 ⇒ 不新建。另补：刷首账态写失败 ⇒
+  `E_GATE_STATE`「卷首已回滚、账态未变」，回滚后 `--verify` PASS。
 - 本格读数：p0 13/13；mcp_test 25/25；orch 全绿；源树 guard 0 红 / 688 项（跳 18，
-  变异 9/9）；盒内 guard 0 红（500 项，跳 42，变异 8/8）；`pack.py --verify` 3 包、
-  `pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中；watch_test 全部通过。
+  变异 9/9；**不含 `daybook-watch/`**）；盒内 guard 0 红（500 项，跳 42，变异 8/8）；
+  `pack.py --verify` 3 包、`pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中；
+  watch_test 全部通过。
 
 ## Unreleased · v4.0.7（施工完成，待终裁）
 

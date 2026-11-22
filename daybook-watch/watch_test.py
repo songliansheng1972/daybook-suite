@@ -193,6 +193,46 @@ def test_journal_corruption():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_refuse_start_zero_touch():
+    """真拒启时登记文件/卷/主账/卷首/终态账/锚点一律零改动，且不新建登记文件。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    try:
+        j = _seed_journal(tmp, cfg, cfg_path, ns, 2)
+        vol = cfg['volumes']['yj']['path']
+        led = os.path.dirname(vol)
+        hp = os.path.join(led, '.%s.卷首头.jsonl' % os.path.basename(vol))
+        raw = open(j, 'rb').read().split(b'\n')
+        raw[1] = b'{not-json}'
+        open(j, 'wb').write(b'\n'.join(raw))
+        vbefore = open(vol, 'rb').read()
+        before = _snap_dir(led)
+        rc, out = _boot_expect_fail(cfg_path)
+        after = _snap_dir(led)
+        hb = os.path.basename(hp)
+        brow = next((r for r in before if r[0] == hb), None)
+        arow = next((r for r in after if r[0] == hb), None)
+        check('真拒启（E_JOURNAL_CORRUPT）⇒ 登记文件不改写、mtime 不变',
+              rc == 2 and 'E_JOURNAL_CORRUPT' in out
+              and brow is not None and brow == arow
+              and open(vol, 'rb').read() == vbefore,
+              (rc, brow, arow, out.strip()[-160:]))
+        check('真拒启 ⇒ 卷/主账/卷首/终态账/锚点全不动、无新增文件',
+              before == after,
+              ([r[0] for r in after if r not in before],
+               [r[0] for r in before if r not in after]))
+        os.remove(hp)
+        before2 = _snap_dir(led)
+        rc2, out2 = _boot_expect_fail(cfg_path)
+        after2 = _snap_dir(led)
+        check('真拒启 ⇒ 登记文件不新建',
+              rc2 == 2 and 'E_JOURNAL_CORRUPT' in out2
+              and not os.path.exists(hp) and before2 == after2,
+              (rc2, os.path.exists(hp),
+               [r[0] for r in after2 if r not in before2]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_root_swap():
     """根被 mv 走 + 原地新建同名目录：追加必须失败，且旧 inode 一字节未变。
     Root renamed away + a new same-named dir: the append must fail and the old inode must be
@@ -848,6 +888,93 @@ def test_refresh_head_unknown():
         check('卷首未登记 ⇒ E_HEAD_UNKNOWN、报文点名需人确认、零写',
               code == 'E_HEAD_UNKNOWN' and '未登记' in msg and '人确认' in msg
               and open(vol, 'rb').read() == old, (code, msg))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        if log is not None:
+            log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_head_sha():
+    """登记 head_sha 随每次刷首更新；非 QJ 内容可连刷；外部改一字节即拒。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('refresh_head head_sha', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = log = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        append(ns, 'yj', '报', '刷首 sha', '皮特', 'sha-base')
+        hp = os.path.join(os.path.dirname(vol),
+                          '.%s.卷首头.jsonl' % os.path.basename(vol))
+
+        def last_reg():
+            rec = None
+            with open(hp, encoding='utf-8') as f:
+                for line in f:
+                    if line.strip():
+                        rec = json.loads(line)
+            return rec or {}
+
+        n = len(_head_block(vol))
+        raw = open(vol, 'rb').read()
+        check('初始化登记 head_sha = 实际卷首 sha',
+              last_reg().get('head_len') == n
+              and last_reg().get('head_sha') == sha256_hex(raw[:n]),
+              (last_reg().get('head_len'), last_reg().get('head_sha')))
+
+        a = ('A' * n).encode('utf-8')
+        b = ('B' * n).encode('utf-8')
+        r1 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': a.decode('utf-8'), 'head_len': n})
+        ok1 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))[0]
+        reg1 = last_reg()
+        check('非 QJ 内容 A 刷首 ⇒ 成功、登记 head_sha=A、verify PASS',
+              r1.get('refreshed') is True and open(vol, 'rb').read()[:n] == a
+              and reg1.get('head_sha') == sha256_hex(a) and ok1 is True,
+              (r1.get('vol_size'), reg1.get('head_sha'), ok1))
+
+        r2 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': b.decode('utf-8'), 'head_len': n})
+        ok2 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))[0]
+        reg2 = last_reg()
+        check('同一卷再刷 B ⇒ 成功、登记 head_sha 更新为 B、verify PASS',
+              r2.get('refreshed') is True and open(vol, 'rb').read()[:n] == b
+              and reg2.get('head_sha') == sha256_hex(b)
+              and reg2.get('head_sha') != reg1.get('head_sha') and ok2 is True,
+              (reg1.get('head_sha'), reg2.get('head_sha'), ok2))
+
+        ap = append(ns, 'yj', '报', '刷首 sha 后', '皮特', 'sha-after')
+        ok3 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))[0]
+        check('两次刷首后 append 正常、verify 仍过',
+              ap.get('ok') is True and ok3 is True, (ap.get('offset'), ok3))
+
+        os.chmod(vol, 0o644)
+        with open(vol, 'r+b') as f:
+            f.seek(0)
+            f.write(b'X')
+        os.chmod(vol, 0o444)
+        snap = open(vol, 'rb').read()
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': ('C' * n), 'head_len': n})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        check('刷首成功后外部改卷首一字节 ⇒ 再刷被拒、零写',
+              code == 'E_HEAD_LEN' and '指纹' in msg
+              and open(vol, 'rb').read() == snap, (code, msg))
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
@@ -2360,6 +2487,7 @@ def main():
         log.close()
 
     test_journal_corruption()
+    test_refuse_start_zero_touch()
     test_root_swap()
     test_append_raw()
     test_append_raw_no_pad()
@@ -2371,6 +2499,7 @@ def main():
     test_refresh_head()
     test_refresh_head_replace()
     test_refresh_head_unknown()
+    test_refresh_head_sha()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

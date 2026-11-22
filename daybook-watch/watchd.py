@@ -240,6 +240,7 @@ class Volume:
         self.digest = sha256_hex(b'')
         self.legacy_block_sha = None
         self.head_len = None            # 值守端自己初始化卷首时写下的长度（登记值）
+        self.head_sha = None            # 登记卷首前 head_len 字节的 sha256（刷首后自更新）
         self.header_path = os.path.join(
             self.dir, '.%s.卷首头.jsonl' % os.path.basename(self.path))
         self.header_fd = None
@@ -959,6 +960,7 @@ class Writer(threading.Thread):
         data = ('\n'.join(head) + '\n').encode('utf-8')
         vs.lr.write(vs.rel, data, mode=safeio.WriteMode.APPEND_CREATE, pad_newline=False)
         vs.head_len = len(data)
+        vs.head_sha = sha256_hex(data)
         return True
 
     def _scan(self, vs):
@@ -1379,6 +1381,8 @@ class Writer(threading.Thread):
                 vs.head_len = int(hl) if hl is not None else None
             except (TypeError, ValueError):
                 vs.head_len = None
+            hs = last.get('head_sha')
+            vs.head_sha = hs if isinstance(hs, str) and hs else None
 
     def _apply_ticket(self, vs, rec):
         no = int(rec['no'])
@@ -1996,10 +2000,10 @@ class Writer(threading.Thread):
             raise WatchError('E_BAD_FRAME', 'head_len 须为整数') from None
         blk = head.encode('utf-8')
         reg = vs.head_len
-        if reg is None:
+        if reg is None or vs.head_sha is None:
             raise WatchError(
                 'E_HEAD_UNKNOWN',
-                '该卷卷首长度未登记，刷新卷首需先由人确认长度；'
+                '该卷卷首长度/指纹未登记，刷新卷首需先由人确认长度；'
                 '本操作只支持值守端自己初始化过的卷，零写')
         if old_len != reg:
             raise WatchError(
@@ -2016,13 +2020,11 @@ class Writer(threading.Thread):
                 'E_HEAD_LEN',
                 '登记的卷首长度 %d B 超过当前卷长 %d B；零写'
                 % (old_len, vs.size))
-        reg_sha = (vs.header_last or {}).get('legacy_block_sha256')
-        if reg_sha:
-            cur_head = os.pread(vs.fd, old_len, 0)
-            if len(cur_head) != old_len or sha256_hex(cur_head) != reg_sha:
-                raise WatchError(
-                    'E_HEAD_LEN',
-                    '当前卷首与登记的卷首指纹不符（可能被外部改过或登记已过期）；零写')
+        cur_head = os.pread(vs.fd, old_len, 0)
+        if len(cur_head) != old_len or sha256_hex(cur_head) != vs.head_sha:
+            raise WatchError(
+                'E_HEAD_LEN',
+                '当前卷首与登记的卷首指纹不符（可能被外部改过）；零写')
 
         head_sha = sha256_hex(blk)
         dup = self.head_receipts.get((vs.name, idem))
@@ -2042,6 +2044,7 @@ class Writer(threading.Thread):
         if len(old_head) != old_len:
             raise WatchError('E_HEAD_LEN', '读不到 %d B 卷首；零写' % old_len)
         old_digest = vs.digest
+        old_head_sha = vs.head_sha
         size0 = vs.size
         intent = {'vol': vs.name, 'idem': idem, 'pre_size': 0, 'len': len(blk),
                   'entry_sha256': head_sha, 'digest_after': None}
@@ -2053,6 +2056,7 @@ class Writer(threading.Thread):
             os.pwrite(rwfd, old_head, 0)
             os.fsync(rwfd)
             self._scan(vs)
+            vs.head_sha = old_head_sha
 
         try:
             with self._gate_scope(vs, None):
@@ -2087,6 +2091,7 @@ class Writer(threading.Thread):
                         'E_VOL_REPLACED',
                         '刷首期间卷文件被替换：%s·零回执' % vs.name)
                 self._scan(vs)
+                vs.head_sha = head_sha
                 intent['digest_after'] = vs.digest
                 # H 是链检查点：repair_state 重放时据此把链基重锚到刷首后的整卷 sha。
                 try:
@@ -2253,6 +2258,7 @@ class Writer(threading.Thread):
                 'last_no': vs.last_no, 'last_time': vs.last_time,
                 'legacy_block_sha256': vs.legacy_block_sha,
                 'head_len': vs.head_len,
+                'head_sha': vs.head_sha,
                 'tail_sha256': sha256_hex(tail),
                 'vol_digest': 'sha256:' + vs.digest,
                 'prev': vs.header_prev,
@@ -2281,6 +2287,7 @@ class Writer(threading.Thread):
                 'v': 1, 'seq': vs.header_seq, 'at': _now_iso(),
                 'kind': 'head_init', 'vol_size': vs.size,
                 'head_len': vs.head_len,
+                'head_sha': vs.head_sha,
                 'legacy_block_sha256': vs.legacy_block_sha,
                 'prev': vs.header_prev,
             }

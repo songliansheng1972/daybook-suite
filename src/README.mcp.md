@@ -87,10 +87,11 @@ timeout=30
 支持边界（续）：
 
 - **窗口 A**：`chmod 444` 之后、账态写入之前被 `kill -9`，重启照常服务，`--verify` 会报红；已落条目由意图账＋卷字节自愈（同 idem 重放 `dup=true`），下一条 append 或手动 `repair_state` 才重立账态。窗口 A 没有落条回执，但 journal 末条 `I` 自带 `digest_after`，用它调 `repair_state` 可 `repaired=True`——该值出自值守端自己的账，不构成外部独立证据。启动时**不自动重立账态**。
-- `refresh_head`：**定长原位覆写卷首**（offset 0）。请求带 `head`（新卷首字节）与 `head_len`；值守端只写字节、不解析卷首语义。`head_len` **必须严格等于值守端自己登记的卷首长度**（`.<卷名>.卷首头.jsonl` 里的 `head_len`），且 `len(head.encode('utf-8'))` 必须等于该登记值；不等 ⇒ `E_HEAD_LEN`，卷／journal／账态／闸态零改动。
-- **老卷边界**：元数据里没有 `head_len` 登记的卷（接入值守端之前就有内容、卷首不是它写的）一律拒绝，返回 `E_HEAD_UNKNOWN`，报文「该卷卷首长度未登记，刷新卷首需先由人确认长度」。**本格只支持值守端自己初始化过的卷**；不会为了让它能用而退化成 `<=`，也不会解析卷首来推断长度。
+- `refresh_head`：**定长原位覆写卷首**（offset 0）。请求带 `head`（新卷首字节）与 `head_len`；值守端只写字节、不解析卷首语义。`head_len` **必须严格等于值守端自己登记的卷首长度**，且 `head` 字节数等于该值；当前卷首前 `head_len` 字节的 sha256 也必须等于登记的 `head_sha`（`.<卷名>.卷首头.jsonl` 里的 `head_len`/`head_sha`）。不等 ⇒ `E_HEAD_LEN`，卷／journal／账态／闸态零改动。每次刷首成功后，登记里的 `head_sha` 按新卷首重算并重写；`legacy_block_sha256` 语义不变，不参与刷首校验。
+- **老卷边界**：元数据里没有 `head_len`/`head_sha` 登记的卷（接入值守端之前就有内容、卷首不是它写的）一律拒绝，返回 `E_HEAD_UNKNOWN`，报文「该卷卷首长度/指纹未登记，刷新卷首需先由人确认长度」。**本格只支持值守端自己初始化过的卷**；不会为了让它能用而退化成 `<=`，也不会解析卷首来推断长度。
 - `refresh_head` 与 append 共用同一 permit 窗口：写前开闸、写后 fsync、封 444、账态在 permit 内封 444 之后原子写。账态写失败回滚卷首并报 `E_GATE_STATE`（未提交）；封闸失败保留字节与账态并报 `E_GATE_STATE`（已提交，用 `repair_state` 收尾）。成功的刷首会向 journal 追加 `H` 检查点（刷首后整卷 sha），`repair_state` 重放链时据此重锚；`H` 同样不解析卷首内容。
 - **只支持定长覆写，不支持整档替换**：`工具/刷卷首.py` 的「临时件 + `os.replace`」会换掉 inode；watchd 持有原 inode 的 fd，写前写后都核 `(dev, ino)`。路径已指向别的 inode ⇒ **`E_VOL_REPLACED`**（与 `E_ROOT_REPLACED` 对称，表示有人在值守端背后整档换过、需人工介入，不是权限问题），且不向旧 inode 写任何字节。变长整档替换一律拒绝。
+- **guard 扫描面**：`daybook-watch/` 不在源树 guard 的 `BASE`（盒内是 `daybook/`）内；watchd 的写路径（含新增 `.<卷名>.卷首头.jsonl`）靠 `watch_test` 与人工复核把关。**`guard 0 红` 不等于「watchd 无未登记写路径」**。
 - `repair_state` 的合法输入是 **journal 重放出的链值**：必须等于 `_chain_matches_disk` 按 journal 的 `digest_prev/entry_sha256` 重算出的末链。正常来自落条回执的 `vol_digest`；窗口 A 取自 journal 末条 `digest_after`。`E_STALE` 的 `current_digest` 只是当前文件 sha，供人比对，不是通行证；外部改卷后自己算当前文件 sha 递进来，仍需 `E_STALE`。
 - `repair_state` 核对的是**当前卷字节 + journal 链条是否自洽**，不证明回执之后没被外部改过；**journal 与卷一起被改也会自洽通过**。单写者前提照旧；`repair_state` **不是防篡改机制**，只保证账态与当前卷字节、journal 链条自洽。
 - 老卷前缀：journal 首条 `pre_size > 0` 时，只有该条 `digest_prev` 等于**当前前缀字节的 sha** 才可修（接入前 300 B 未变即可）；前缀被改、或 journal 从半截链开始而没有卷首 D_0，返回 `E_STALE`。`repair_state` 不覆盖 journal 没回溯到的历史。
