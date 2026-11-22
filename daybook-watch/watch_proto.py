@@ -30,6 +30,7 @@ EXIT_CODES = {
     'E_INTERNAL': 6,
     'E_GATE_STATE': 6,
     'E_VOL_READONLY': 6,
+    'E_VOL_REPLACED': 6,
     'E_CHECKSUM': 6,
     'E_ATTACHMENT': 6,
     'E_SELFCHECK': 6,
@@ -38,6 +39,7 @@ EXIT_CODES = {
     'E_JOURNAL_CORRUPT': 6,
     'E_JOURNAL_WRITE': 6,
     'E_IDEM_CONFLICT': 2,
+    'E_HEAD_LEN': 2,
 }
 
 

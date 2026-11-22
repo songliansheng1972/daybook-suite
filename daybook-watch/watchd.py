@@ -517,6 +517,7 @@ class Writer(threading.Thread):
         self.start_error = None
         self.volumes = {}
         self.receipts = {}
+        self.head_receipts = {}    # refresh_head 回执（与 append 分开，避免同 idem 串用）
         self.idem_sha = {}
         self.vol_end = {}          # 恢复后每卷可核对的最后落点（含作废意图的 pre）
         self.plans = {}            # 待截清单：全部对账通过后才执行 ftruncate
@@ -1008,7 +1009,7 @@ class Writer(threading.Thread):
                 '按路径写入会把回执说成假话，故拒绝（零写）' % vs.root.label)
         if self._volume_replaced(vs):
             raise WatchError(
-                'E_VOL_READONLY', '卷 %s 的文件已被替换（根内 %s）·拒绝写入'
+                'E_VOL_REPLACED', '卷 %s 的文件已被替换（根内 %s）·拒绝写入'
                 % (vs.name, vs.rel.parts[-1]))
 
     def _rollback(self, vs, pre, why, idem, fd=None):
@@ -1396,6 +1397,8 @@ class Writer(threading.Thread):
             res = self._burn(req)
         elif op == 'repair_state':
             res = self._repair_state(req)
+        elif op == 'refresh_head':
+            res = self._refresh_head(req)
         else:
             raise WatchError('E_BAD_FRAME', '未知写操作：%s' % op)
         job['result'] = res
@@ -1458,10 +1461,36 @@ class Writer(threading.Thread):
                             and not cand.get('_aborted')):
                         cand['_aborted'] = True
                         break
-            for rec in recs:
-                if rec.get('vol') != vs.name:
+            # HA 作废它前面的 H（刷首账态写失败时补记）；与 append 的 A/I 分开。
+            for i, rec in enumerate(recs):
+                if rec.get('t') != 'HA' or rec.get('vol') != vs.name:
                     continue
-                if rec.get('t') != 'I' or rec.get('_aborted'):
+                idem = rec.get('idem')
+                for j in range(i - 1, -1, -1):
+                    cand = recs[j]
+                    if (cand.get('t') == 'H' and cand.get('vol') == vs.name
+                            and cand.get('idem') == idem
+                            and not cand.get('_aborted')):
+                        cand['_aborted'] = True
+                        break
+            has_head = any(r.get('t') == 'H' and r.get('vol') == vs.name
+                           and not r.get('_aborted') for r in recs)
+            for rec in recs:
+                if rec.get('vol') != vs.name or rec.get('_aborted'):
+                    continue
+                if rec.get('t') == 'H':
+                    hsize = int(rec.get('size', -1))
+                    after = str(rec.get('digest_after') or '')
+                    if hsize < 0 or not after:
+                        return False
+                    with open(vs.path, 'rb') as vf:
+                        prefix = vf.read(hsize)
+                    if len(prefix) != hsize or sha256_hex(prefix) != after:
+                        return False
+                    prev = after
+                    last_end = hsize
+                    continue
+                if rec.get('t') != 'I':
                     continue
                 pre = int(rec.get('pre_size', -1))
                 ln = int(rec.get('len', -1))
@@ -1471,10 +1500,12 @@ class Writer(threading.Thread):
                     prev = str(rec.get('digest_prev') or '')
                     # journal 首条之前不能有未核对的卷前缀：
                     # 首条 pre_size 处的前缀必须正是这条记录的 D_0。
-                    with open(vs.path, 'rb') as vf:
-                        prefix = vf.read(pre)
-                    if len(prefix) != pre or sha256_hex(prefix) != prev:
-                        return False
+                    # 刷首过的卷由 H 检查点整段核过前缀，不再拿旧 D_0 卡它。
+                    if not has_head:
+                        with open(vs.path, 'rb') as vf:
+                            prefix = vf.read(pre)
+                        if len(prefix) != pre or sha256_hex(prefix) != prev:
+                            return False
                 if str(rec.get('digest_prev') or '') != prev:
                     return False
                 with open(vs.path, 'rb') as vf:
@@ -1602,6 +1633,9 @@ class Writer(threading.Thread):
             raise WatchError(vs.fatal_code, vs.fatal)
         self._validate_common(req)
         idem = req['idem']
+        if (vs.name, idem) in self.head_receipts:
+            raise WatchError('E_IDEM_CONFLICT',
+                             '同 idem 已用于 refresh_head·本次零写')
         body_b = str(req.get('body') or '').encode('utf-8')
         body_sha = sha256_hex(body_b)
         if req.get('body_sha256') and req['body_sha256'] != body_sha:
@@ -1914,7 +1948,8 @@ class Writer(threading.Thread):
                     'vol': vs.name, 'idem': idem, 'pre_size': None, 'len': None,
                     'entry_sha256': None, 'digest_after': vs.digest,
                 }, True)
-        rec = self.receipts.get((vs.name, idem)) or {}
+        rec = (self.receipts.get((vs.name, idem))
+               or self.head_receipts.get((vs.name, idem)) or {})
         off = rec.get('offset')
         return ok({
             'ok': True, 'v': PROTO_V, 'volume': vs.name, 'idem': idem,
@@ -1926,6 +1961,173 @@ class Writer(threading.Thread):
             'state_path': self.gate_state,
             'offset_reason': None if off is not None else 'no_receipt',
         })
+
+    def _refresh_head(self, req):
+        """定长原位覆写卷首（offset 0）；只写字节、不解析卷首语义。
+        Fixed-length in-place head overwrite at offset 0; never parses head semantics.
+        ★ 只支持 `os.pwrite(fd, blk, 0)` 这一种模式。调用方若用「临时件 + os.replace」
+          换了 inode，本进程持有的仍是旧 inode：写前写后都比 (dev,ino)，不等即拒。
+        ★ Length must stay identical (`len(head) == head_len`); otherwise refuse with
+          E_HEAD_LEN and zero writes. No variable-length whole-file replacement."""
+        vs = self._volume(req)
+        if vs.fatal:
+            raise WatchError(vs.fatal_code, vs.fatal)
+        idem = str(req.get('idem') or '')
+        if not IDEM_RE.match(idem):
+            raise WatchError('E_BAD_FRAME', 'idem 须 16–64 字符 [A-Za-z0-9_-]')
+        head = req.get('head')
+        if not isinstance(head, str) or not head:
+            raise WatchError('E_BAD_FRAME', '缺字段 head')
+        if req.get('head_len') is None:
+            raise WatchError('E_BAD_FRAME', '缺字段 head_len')
+        try:
+            old_len = int(req['head_len'])
+        except (TypeError, ValueError):
+            raise WatchError('E_BAD_FRAME', 'head_len 须为整数') from None
+        blk = head.encode('utf-8')
+        if old_len <= 0:
+            raise WatchError('E_HEAD_LEN', '卷首长度须为正：%d B；零写' % old_len)
+        if len(blk) != old_len:
+            raise WatchError(
+                'E_HEAD_LEN',
+                '卷首长度不得变化：原 %d B，新 %d B；不做变长整档替换，零写'
+                % (old_len, len(blk)))
+        if old_len > vs.size:
+            raise WatchError('E_HEAD_LEN',
+                             '卷首长度 %d B 超过当前卷长 %d B；零写'
+                             % (old_len, vs.size))
+
+        head_sha = sha256_hex(blk)
+        dup = self.head_receipts.get((vs.name, idem))
+        if dup:
+            if dup.get('head_sha256') != head_sha:
+                raise WatchError('E_IDEM_CONFLICT',
+                                 '同 idem 不同卷首内容·本次零写')
+            out = dict(dup)
+            out['dup'] = True
+            return ok(out)
+        if (vs.name, idem) in self.receipts:
+            raise WatchError('E_IDEM_CONFLICT',
+                             '同 idem 已用于 append·本次零写')
+
+        self._raise_replaced(vs)
+        old_head = os.pread(vs.fd, old_len, 0)
+        if len(old_head) != old_len:
+            raise WatchError('E_HEAD_LEN', '读不到 %d B 卷首；零写' % old_len)
+        old_digest = vs.digest
+        size0 = vs.size
+        intent = {'vol': vs.name, 'idem': idem, 'pre_size': 0, 'len': len(blk),
+                  'entry_sha256': head_sha, 'digest_after': None}
+
+        rwfd = None
+        state_written = False
+
+        def restore():
+            os.pwrite(rwfd, old_head, 0)
+            os.fsync(rwfd)
+            self._scan(vs)
+
+        try:
+            with self._gate_scope(vs, None):
+                rwfd = self._open_rw(vs)
+                a, b = os.fstat(rwfd), os.fstat(vs.fd)
+                if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+                    raise WatchError(
+                        'E_VOL_REPLACED',
+                        '卷文件已被整档替换（inode 已变）：refresh_head 只支持定长 pwrite，'
+                        '拒绝临时件 + os.replace，零写')
+                os.pwrite(rwfd, blk, 0)
+                os.fsync(rwfd)
+                if os.pread(rwfd, len(blk), 0) != blk:
+                    restore()
+                    self._rollback(vs, size0, 'refresh_head 写后自检失败',
+                                   idem, fd=rwfd)
+                    vs.fatal_code = 'E_SELFCHECK'
+                    vs.fatal = '写后自检失败：%s 卷首' % vs.name
+                    raise WatchError('E_SELFCHECK', vs.fatal)
+                if self._root_replaced(vs):
+                    restore()
+                    self._rollback(vs, size0, 'refresh_head 期间账本根被替换',
+                                   idem, fd=rwfd)
+                    raise WatchError(
+                        'E_ROOT_REPLACED',
+                        '刷首期间账本根被替换：%s·零回执' % vs.name)
+                if self._volume_replaced(vs):
+                    restore()
+                    self._rollback(vs, size0, 'refresh_head 期间卷被替换',
+                                   idem, fd=rwfd)
+                    raise WatchError(
+                        'E_VOL_REPLACED',
+                        '刷首期间卷文件被替换：%s·零回执' % vs.name)
+                self._scan(vs)
+                intent['digest_after'] = vs.digest
+                # H 是链检查点：repair_state 重放时据此把链基重锚到刷首后的整卷 sha。
+                try:
+                    self._journal_append({
+                        't': 'H', 'vol': vs.name, 'idem': idem, 'at': _now_iso(),
+                        'head_len': len(blk), 'head_sha256': head_sha,
+                        'size': vs.size, 'digest_prev': old_digest,
+                        'digest_after': vs.digest,
+                    })
+                except Exception as exc:                  # noqa: BLE001
+                    restore()
+                    raise WatchError('E_JOURNAL_WRITE',
+                                     '刷首未落账：%s（卷首已回滚）' % exc) from None
+                if self._gate_state_path(vs):
+                    try:
+                        self._seal_and_write_state(
+                            vs, 'watchd refresh_head idem=%s' % idem)
+                        state_written = True
+                    except Exception as exc:              # noqa: BLE001
+                        restore()
+                        self._journal_append({
+                            't': 'HA', 'vol': vs.name, 'idem': idem,
+                            'at': _now_iso(), 'why': '账态写失败'})
+                        raise _GateStateFailure(
+                            '账态写失败（卷首已回滚、账态未变）：%s' % exc,
+                            committed=False,
+                            detail={'idem': idem, 'volume': vs.name,
+                                    'error': str(exc)}) from None
+        except _GateStateFailure as exc:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise self._gate_state_error(exc, intent, False)
+        except WatchError:
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise
+        except Exception as exc:                          # noqa: BLE001
+            if state_written:
+                if rwfd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(rwfd)
+                raise self._gate_state_error(
+                    _GateStateFailure('封闸失败：%s' % exc, True,
+                                      {'error': str(exc)}), intent, True)
+            if rwfd is not None:
+                with contextlib.suppress(Exception):
+                    restore()
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise WatchError('E_VOL_READONLY', '刷首失败：%s' % exc)
+
+        receipt = {
+            'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
+            'refreshed': True, 'head_bytes': len(blk), 'head_sha256': head_sha,
+            'offset': 0, 'length': len(blk),
+            'vol_size': vs.size,
+            'vol_digest': 'sha256:' + vs.digest,
+            'vol_digest_prev': 'sha256:' + old_digest,
+            'state_path': self.gate_state if self._gate_state_path(vs) else None,
+            'fsync': True, 'dup': False, 'committed_at': _now_iso(),
+        }
+        self.head_receipts[(vs.name, idem)] = receipt
+        if rwfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(rwfd)
+        return ok(receipt)
 
     def _attachment(self, vs, req, body_b, no, line):
         if len(body_b) <= self.max_body:
@@ -2089,7 +2291,8 @@ def handle_request(app, req):
         raise WatchError('E_UNAUTH', 'token 缺失或错误')
     op = req.get('op')
     w = app.writer
-    if op in ('append', 'append_raw', 'reserve', 'burn', 'repair_state'):
+    if op in ('append', 'append_raw', 'reserve', 'burn', 'repair_state',
+              'refresh_head'):
         job = {'op': op, 'req': req, 'event': threading.Event(), 'result': None}
         try:
             w.q.put_nowait(job)

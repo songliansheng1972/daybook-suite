@@ -634,6 +634,174 @@ def test_repair_retry_same_idem():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _head_block(path):
+    with open(path, 'rb') as f:
+        lines = f.read().split(b'\n')
+    b = e = None
+    for i, line in enumerate(lines):
+        if b is None and b'QJ-HEAD-BEGIN' in line:
+            b = i
+        elif b is not None and b'QJ-HEAD-END' in line:
+            e = i
+            break
+    if b is None or e is None:
+        return None
+    return b'\n'.join(lines[b:e + 1]) + b'\n'
+
+
+def _mutate_head(blk):
+    if b' ' in blk:
+        return blk.replace(b' ', b'_', 1)
+    return blk[:-2] + (b'.' if blk[-2:-1] != b'.' else b',') + blk[-1:]
+
+
+def test_refresh_head():
+    """刷新卷首：只支持定长 pwrite；长度变即拒；刷后 append 落点不歪。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('refresh_head', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        append(ns, 'yj', '报', '刷首前', '皮特', 'before-refresh')
+        old_head = _head_block(vol)
+        old_len = len(old_head)
+        new_head = _mutate_head(old_head)
+        old_size = os.path.getsize(vol)
+        old_sha = gate.sha256(vol)
+        old_state = gate.read_state(cfg['gate_state'])
+        snap_vol = open(vol, 'rb').read()
+        snap_j = open(cfg['journal'], 'rb').read()
+        snap_st = open(cfg['gate_state'], 'rb').read()
+        snap_mode = gate.mode_of(vol)
+
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': (new_head + b'X').decode('utf-8'),
+                            'head_len': old_len})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        check('刷首长度变化 ⇒ E_HEAD_LEN、卷/journal/账态/闸态全不动',
+              code == 'E_HEAD_LEN' and '长度' in msg
+              and open(vol, 'rb').read() == snap_vol
+              and open(cfg['journal'], 'rb').read() == snap_j
+              and open(cfg['gate_state'], 'rb').read() == snap_st
+              and gate.mode_of(vol) == snap_mode, (code, msg))
+
+        rid = os.urandom(16).hex()
+        rp = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': rid, 'head': new_head.decode('utf-8'),
+                             'head_len': old_len})
+        st = gate.read_state(cfg['gate_state'])
+        ok, why = gate.verify(vol, state=st)
+        check('正常刷首同长度 ⇒ 卷长不变、sha 变、账态更新、verify PASS',
+              rp.get('refreshed') is True
+              and os.path.getsize(vol) == old_size
+              and gate.sha256(vol) != old_sha
+              and _head_block(vol) == new_head
+              and gate.mode_of(vol) == 0o444
+              and st.get('size') == old_size
+              and st.get('sha256') == gate.sha256(vol)
+              and ok is True,
+              (rp, gate.sha256(vol)[:12], st, ok, why))
+
+        st_fail = gate.read_state(cfg['gate_state'])
+        head_fail = _head_block(vol)
+        next_head = _mutate_head(head_fail)
+        os.chmod(tmp, 0o500)
+        code2 = msg2 = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': next_head.decode('utf-8'),
+                            'head_len': old_len})
+            code2 = 'OK'
+        except WatchError as exc:
+            code2, msg2 = exc.code, exc.message
+        os.chmod(tmp, 0o700)
+        ok_fail, why_fail = gate.verify(
+            vol, state=gate.read_state(cfg['gate_state']))
+        check('刷首账态失败 ⇒ E_GATE_STATE（卷首回滚、账态未变、verify PASS）',
+              code2 == 'E_GATE_STATE' and '未变' in msg2
+              and _head_block(vol) == head_fail
+              and os.path.getsize(vol) == old_size
+              and gate.read_state(cfg['gate_state']) == st_fail
+              and ok_fail is True, (code2, msg2, ok_fail, why_fail))
+
+        r2 = append(ns, 'yj', '报', '刷首后', '皮特', 'after-refresh')
+        st2 = gate.read_state(cfg['gate_state'])
+        ok2, why2 = gate.verify(vol, state=st2)
+        check('刷首后 append ⇒ 正常落条、offset 未歪、verify 仍过',
+              r2.get('ok') is True and r2.get('offset') == old_size
+              and os.path.getsize(vol) > old_size
+              and ok2 is True, (r2, ok2, why2))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_head_replace():
+    """临时件 + os.replace 换 inode ⇒ 拒写，旧 inode 字节未动。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('refresh_head 换 inode', False, '未找到 %s' % gate_path)
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+        append(ns, 'yj', '报', '换 inode 前', '皮特', 'before-replace')
+        old_fd = os.open(vol, os.O_RDONLY)
+        old_bytes = os.pread(old_fd, os.fstat(old_fd).st_size, 0)
+        st_before = open(cfg['gate_state'], 'rb').read()
+        head = _head_block(vol)
+        new_head = _mutate_head(head)
+        swap = vol + '.swap'
+        with open(swap, 'wb') as f:
+            f.write(old_bytes)
+        os.chmod(swap, 0o444)
+        os.replace(swap, vol)
+        code = msg = ''
+        try:
+            wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                            'idem': os.urandom(16).hex(),
+                            'head': new_head.decode('utf-8'),
+                            'head_len': len(head)})
+            code = 'OK'
+        except WatchError as exc:
+            code, msg = exc.code, exc.message
+        old_after = os.pread(old_fd, len(old_bytes), 0)
+        check('临时件 + os.replace（换 inode）⇒ E_VOL_REPLACED、旧 inode 字节未动',
+              code == 'E_VOL_REPLACED' and '替换' in msg
+              and old_after == old_bytes
+              and open(vol, 'rb').read() == old_bytes
+              and open(cfg['gate_state'], 'rb').read() == st_before,
+              (code, msg))
+        os.close(old_fd)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_client_idem_reuse():
     """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -2145,6 +2313,8 @@ def main():
     test_repair_stale_external_change()
     test_repair_old_prefix()
     test_repair_retry_same_idem()
+    test_refresh_head()
+    test_refresh_head_replace()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

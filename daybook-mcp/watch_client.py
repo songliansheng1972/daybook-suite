@@ -93,11 +93,13 @@ def burn(socket_path, token_file, volume, ticket, timeout=30):
     }, timeout=timeout)
 
 
-def refresh_head(socket_path, token_file, volume, budget=None, timeout=30):
-    req = {'op': 'refresh_head', 'volume': volume}
-    if budget is not None:
-        req['budget'] = int(budget)
-    return send_request(socket_path, token_file, req, timeout=timeout)
+def refresh_head(socket_path, token_file, volume, head, head_len, idem, timeout=30):
+    """定长原位刷卷首：head 字节数必须等于 head_len（原卷首占用）。
+    Fixed-length head refresh; `head` must encode to exactly `head_len` bytes."""
+    return send_request(socket_path, token_file, {
+        'op': 'refresh_head', 'volume': volume, 'idem': idem,
+        'head': head, 'head_len': int(head_len),
+    }, timeout=timeout)
 
 
 def repair_state(socket_path, token_file, volume, idem, vol_digest, timeout=30):

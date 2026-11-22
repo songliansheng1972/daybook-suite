@@ -89,6 +89,33 @@
   `pack.py --verify` 3 包、`pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中。
   其余读数沿用 `58907e9`：p0 13/13、mcp_test 25/25、orch 全绿、盒内 guard 8/8。
 
+## Unreleased · 值守端接入（格 3：卷首定长刷新）
+
+- 新增 `op='refresh_head'`：请求带 `head`（新卷首字节）与 `head_len`（原卷首占用字节数），
+  值守端在 offset 0 做**定长原位覆写**，只写字节、不解析卷首语义。`len(head.encode('utf-8'))`
+  必须等于 `head_len` 且不超过当前卷长，否则 `E_HEAD_LEN`，卷／journal／账态／闸态零改动。
+- 与 append 共用同一 permit 窗口：写前开闸、写后 fsync、封 444、账态在 permit 内封 444 之后
+  原子写。账态写失败回滚卷首到原字节并报 `E_GATE_STATE`（未提交）；封闸失败保留字节与账态并报
+  `E_GATE_STATE`（已提交，用 `repair_state` 收尾）。
+- **只支持定长覆写，不支持整档替换**：`工具/刷卷首.py` 的「临时件 + `os.replace`」会换掉
+  inode；watchd 持有原 inode 的 fd，写前写后都核 `(dev, ino)`。路径已指向别的 inode ⇒
+  **`E_VOL_REPLACED`**（与 `E_ROOT_REPLACED` 对称，表示有人在值守端背后整档换过、需人工
+  介入，不是权限问题），且不向旧 inode 写任何字节。变长整档替换一律拒绝。
+- 成功的刷首向 journal 追加 `H` 检查点（刷首后整卷 sha、head sha、size），`repair_state`
+  重放链时据此把链基重锚到刷首后的卷；`H` 不解析卷首内容。
+- 客户端签名改为 `refresh_head(socket_path, token_file, volume, head, head_len, idem)`，
+  不再接受 `budget`；长度校验在值守端完成，不符返回 `E_HEAD_LEN`。
+- 实测读数（`watch_test.py`）：① 头 411 B、递 412 B ⇒ `E_HEAD_LEN`
+  「卷首长度不得变化：原 411 B，新 412 B；不做变长整档替换，零写」，卷/journal/账态/闸态
+  快照逐项全同；② 同长度刷首 ⇒ 卷长 482 不变、sha 改变且账态 `sha` = 实际卷 sha、
+  `size=482`、`mode=0o444`、`--verify` PASS；③ 刷首后立刻 append ⇒
+  `offset=482`、卷 552 B、`--verify` 仍 PASS；④ 临时件 + `os.replace` 换 inode ⇒
+  `E_VOL_REPLACED`「卷 yj 的文件已被替换」，旧 inode 字节、path 字节、账态均未动。
+  另补：刷首账态写失败 ⇒ `E_GATE_STATE`「卷首已回滚、账态未变」，回滚后 `--verify` PASS。
+- 本格读数：p0 13/13；mcp_test 25/25；orch 全绿；源树 guard 0 红 / 688 项（跳 18，
+  变异 9/9）；盒内 guard 0 红（500 项，跳 42，变异 8/8）；`pack.py --verify` 3 包、
+  `pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中；watch_test 全部通过。
+
 ## Unreleased · v4.0.7（施工完成，待终裁）
 
 **接口面变更（破坏性）**
