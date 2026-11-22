@@ -1197,6 +1197,13 @@ _READONLY_CALLS = {
     ('mcp_transport.py', 'write_message', 'write'): 'stdio 协议输出，不是账本根写入',
     ('agent_message.py', 'send', 'socket.socket'): 'Unix socket 通知，不是账本根写入',
     ('agent_message.py', 'sock_path', 'socket.socket'): 'socket 路径探测，不是账本根写入',
+    ('watch_client.py', 'send_request', 'open'): '只读 token_file，不是账本根写入',
+    ('watch_client.py', 'send_request', 'socket.socket'): 'Unix socket 出站，不是账本根写入',
+    ('watch_client.py', 'send_request', 'settimeout'): 'socket 超时设置，不是账本根写入',
+    ('watch_client.py', 'send_request', 'connect'): 'socket 连接，不是账本根写入',
+    ('watch_client.py', 'send_request', 'sendall'): 'socket 发送，不是账本根写入',
+    ('watch_client.py', 'send_request', 'makefile'): 'socket 读回执，不是账本根写入',
+    ('watch_client.py', 'send_request', 'close'): 'socket 关闭，不是账本根写入',
 }
 
 

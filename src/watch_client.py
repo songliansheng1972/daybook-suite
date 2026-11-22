@@ -39,7 +39,7 @@ def _token(token_file):
     return tok
 
 
-def request(socket_path, token_file, req, timeout=30):
+def send_request(socket_path, token_file, req, timeout=30):
     """发一请求、收一回执；连不上即 E_NO_DAEMON，绝不回落本地直写。
     Send one request; unreachable daemon ⇒ E_NO_DAEMON, never fall back to a local write."""
     body = dict(req)
@@ -75,20 +75,20 @@ def append_raw(socket_path, token_file, volume, entry, idem=None, timeout=30):
     Raw passthrough: idem/body_sha256 are both derived from the full entry bytes."""
     b = entry.encode('utf-8')
     h = hashlib.sha256(b).hexdigest()
-    return request(socket_path, token_file, {
+    return send_request(socket_path, token_file, {
         'op': 'append_raw', 'volume': volume, 'idem': idem or h,
         'entry': entry, 'body_sha256': h,
     }, timeout=timeout)
 
 
 def reserve(socket_path, token_file, volume, author, title='', timeout=30):
-    return request(socket_path, token_file, {
+    return send_request(socket_path, token_file, {
         'op': 'reserve', 'volume': volume, 'author': author, 'title': title,
     }, timeout=timeout)
 
 
 def burn(socket_path, token_file, volume, ticket, timeout=30):
-    return request(socket_path, token_file, {
+    return send_request(socket_path, token_file, {
         'op': 'burn', 'volume': volume, 'ticket': int(ticket),
     }, timeout=timeout)
 
@@ -97,4 +97,4 @@ def refresh_head(socket_path, token_file, volume, budget=None, timeout=30):
     req = {'op': 'refresh_head', 'volume': volume}
     if budget is not None:
         req['budget'] = int(budget)
-    return request(socket_path, token_file, req, timeout=timeout)
+    return send_request(socket_path, token_file, req, timeout=timeout)

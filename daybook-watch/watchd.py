@@ -1620,8 +1620,7 @@ class Writer(threading.Thread):
                                  current_size=vs.size)
 
         self._raise_replaced(vs)
-        pad = b'\n' if (vs.size > 0 and not vs.last_byte_nl) else b''
-        payload = pad + entry_b
+        payload = entry_b
         if len(payload) > self.max_entry:
             raise WatchError('E_TOO_LARGE', '整条超 max_entry=%d' % self.max_entry)
         entry_sha = sha256_hex(payload)

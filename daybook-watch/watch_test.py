@@ -267,6 +267,45 @@ def test_append_raw():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_append_raw_no_pad():
+    """补换行归调用方：值守端不补；entry 不以换行结尾直接 E_BAD_FRAME 零写。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        vol = cfg['volumes']['demo']['path']
+        residue = b'RESIDUE-NO-NEWLINE'
+        with open(vol, 'wb') as f:
+            f.write(residue)
+        p, log = start_daemon(tmp, cfg_path)
+        entry = '\n[2026-11-22 10:02] [报] [raw] [皮特] no-double-pad\n\n'
+        h = sha256_hex(entry)
+        r = wc.request(ns, {'op': 'append_raw', 'idem': h, 'volume': 'demo',
+                            'entry': entry, 'body_sha256': h})
+        got = open(vol, 'rb').read()
+        check('raw 值守端不补换行（卷尾残渣只由调用方补一个）',
+              got == residue + entry.encode('utf-8')
+              and got != residue + b'\n' + entry.encode('utf-8'), got)
+        check('raw 残渣场景 offset/length 对得上',
+              r.get('offset') == len(residue)
+              and r.get('length') == len(entry.encode('utf-8')), r)
+        before = open(vol, 'rb').read()
+        bad = '[2026-11-22 10:03] [报] [raw] [皮特] no-tail-newline'
+        try:
+            wc.request(ns, {'op': 'append_raw', 'idem': sha256_hex(bad), 'volume': 'demo',
+                            'entry': bad, 'body_sha256': sha256_hex(bad)})
+            code = 'OK'
+        except WatchError as exc:
+            code = exc.code
+        check('raw 不以换行结尾 ⇒ E_BAD_FRAME 且零写',
+              code == 'E_BAD_FRAME' and open(vol, 'rb').read() == before, code)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_client_idem_reuse():
     """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -1772,6 +1811,7 @@ def main():
     test_journal_corruption()
     test_root_swap()
     test_append_raw()
+    test_append_raw_no_pad()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

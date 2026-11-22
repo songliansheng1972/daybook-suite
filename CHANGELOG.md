@@ -16,11 +16,18 @@
   `body_sha256`，同 idem 不同字节返回 `E_IDEM_CONFLICT` 且零写。
 - `daybook_append` 在 `[watch].socket` 存在时 raw 透传；验签、拼头、审计仍在璇玑侧。
   值守端不可达/报错 ⇒ `E_NO_DAEMON` 等 `isError`，零写，**不自动回落本地直写**。
+- **行为变更（格 1 补登）**：换行补位归调用方。`watchd` 不再按卷尾状态补 `\n`；
+  `entry` 不以 `\n` 结尾直接 `E_BAD_FRAME`。MCP 侧按磁盘末字节补一次，避免
+  `RESIDUE-NO-NEWLINE\n\n[条目]` 的双空行。`watch_test` 增残渣卷与无尾换行两格。
+- 支持边界：`(PIPE_BUF, 1MiB]` 为就地追加，无锁读者可能见半条；raw 只受
+  `max_entry=1MiB` 约束，不受 `max_body=4096`；raw 写 `total_entries` 只加 1、不解析格式，
+  重启 `_scan` 对非单条字节的计数可能与运行态不同（仅显示面）。
 - 门禁口径变化：`mcp_test.py` 由 24 项变 25 项，新增 W1
   `test_append_watch_no_fallback`；它判四件事：`isError`、错误文本含 `E_NO_DAEMON`、
   含「未回落本地直写」、卷字节前后完全相同。不是「多一项所以更绿」，而是把无降级写成判据。
-- 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红（688 项，PASS 686，
-  跳过 18）；盒内 guard 0 红（变异 8/8 杀死）；两套 `--verify` 各 3 包全同；path_leak 275 件 0 命中。
+- 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红 / 688 项（PASS 688；
+  跳过 18 项不计入）；盒内 guard 0 红（变异 8/8 杀死）；`pack.py` 3 包、
+  `pack_pypi.py` 三包逐一 `--verify` 全同；path_leak 275 件 0 命中。
 
 ## Unreleased · v4.0.7（施工完成，待终裁）
 
