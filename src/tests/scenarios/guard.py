@@ -154,6 +154,8 @@ WRITE_PATHS = (
     ('mcp_test.py', 'test_subscribe_push', 'other', '随包测试：目标由 tempfile 生成'),
     ('mcp_test.py', 'test_append_schema_and_proxy', 'other',
      '随包测试：只读 schema + 直连未签名，写目标由 tempfile 生成'),
+    ('mcp_test.py', 'test_append_watch_no_fallback', 'other',
+     '随包测试：值守不可达零写，目标由 tempfile 生成'),
     ('mcp_test.py', 'main', 'other', '随包测试：rmtree 只清 tempfile 目录'),
     ('mcp_tools.py', '_wal', 'ledger', '账本内容/派生件（临界区内复用 held）'),
     ('orch_fixes_test.py', '_fresh_root', 'other', '随包测试：目标由 tempfile 生成'),
@@ -304,6 +306,7 @@ _FIRST_PARTY_MODULES = frozenset({
     'agent_registry', 'agent_heartbeat', 'agent_lock', 'agent_message',
     'cross_ref', 'mcp_prompts', 'mcp_resources', 'mcp_server', 'mcp_subscribe',
     'mcp_tools', 'mcp_transport', 'orchestrator', 'task_volume', 'volume_paths',
+    'watch_client',
 })
 _MUTATOR_OWNER = {
     'open': 'LockedRoot',

@@ -7,6 +7,21 @@
 
 ---
 
+## Unreleased · 值守端接入（格 1：raw 透传）
+
+- `daybook.conf` 新增 `[watch]`；只有 `socket` 非空才启用，不填 = 单机直写。
+  `conf_norm.KNOWN_SECTIONS` 同步增加 `watch`，`src` 与三盒四份同源。
+- `watchd` 新增 `append_raw`：只写调用方给的整条字节，不拼头、不解析条目格式、不回报条号；
+  回执字段为 `offset` / `length` / `entry_sha256` / `vol_digest`；幂等键按整条字节的
+  `body_sha256`，同 idem 不同字节返回 `E_IDEM_CONFLICT` 且零写。
+- `daybook_append` 在 `[watch].socket` 存在时 raw 透传；验签、拼头、审计仍在璇玑侧。
+  值守端不可达/报错 ⇒ `E_NO_DAEMON` 等 `isError`，零写，**不自动回落本地直写**。
+- 门禁口径变化：`mcp_test.py` 由 24 项变 25 项，新增 W1
+  `test_append_watch_no_fallback`；它判四件事：`isError`、错误文本含 `E_NO_DAEMON`、
+  含「未回落本地直写」、卷字节前后完全相同。不是「多一项所以更绿」，而是把无降级写成判据。
+- 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红（688 项，PASS 686，
+  跳过 18）；盒内 guard 0 红（变异 8/8 杀死）；两套 `--verify` 各 3 包全同；path_leak 275 件 0 命中。
+
 ## Unreleased · v4.0.7（施工完成，待终裁）
 
 **接口面变更（破坏性）**

@@ -57,6 +57,22 @@ python3 mcp_server.py        # JSON-RPC 2.0 over stdio
 
 把 `mcp_server.py` 配成任意 MCP 客户端的 **stdio server** 即可。`DAYBOOK_ROOT` 指定 **conf 所在目录**（默认当前工作目录；账本根由 conf 的 `[index] root` 决定，找不到 conf 即 rc=2）。
 
+## 可选：值守端写路径
+
+`daybook.conf` 新增 `[watch]` 节；**只有 `socket` 非空才启用**，不填就是单机直写：
+
+```ini
+[watch]
+socket=/path/to/watchd.sock
+token_file=~/.daybook/token
+timeout=30
+```
+
+启用后，`daybook_append` 仍在璇玑侧完成**验签、拼头、审计**，再把整条字节 raw 透传给值守端；值守端只代持单写者身份与锁，负责幂等、journal、fsync、digest、gate，**不解析条目格式、不回报条号**。回执字段是
+`offset` / `length` / `entry_sha256` / `vol_digest`；幂等键按整条字节的 `body_sha256`，不再按标题+正文这类语义字段。
+
+**没有自动降级**：`[watch].socket` 配了但值守端不可达或报错，`daybook_append` 返回 `isError`（如 `E_NO_DAEMON`），**零写、不回落本地直写**。要回到单机直写，删掉 `socket`，这是人的动作，不是进程自动选择。
+
 ## 边界（诚实）
 
 - 查询是**字段＋子串**匹配，不是语义 / 向量检索。

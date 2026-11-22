@@ -286,6 +286,39 @@ def get_pipe_buf(path):
         return FALLBACK_LIMIT
 
 
+def build_entry(kind, title, msg, author='未标', to=None,
+                author_id=None, unregistered=False, msg_id=None,
+                re_ref=None, sig=None, now=None, root=None):
+    """只拼条目字节、不落盘（值守端 raw 透传与 append_one 共用同一格式）。
+    Render the entry bytes without writing (shared by append_one and the watch raw path)."""
+    now = now or time.strftime('%Y-%m-%d %H:%M:%S')
+    head = '[%s] [%s] [%s] [%s] ' % (now, kind, title, author)
+    if author_id:
+        head += '[id=%s] ' % author_id
+    try:
+        from instance import token as _inst_token
+        _inst = _inst_token(root)
+    except Exception:                                # noqa: BLE001
+        _inst = None
+    if _inst:
+        head += '[实例=%s] ' % _inst
+    if unregistered:
+        head += '[未注册] '
+    if msg_id:
+        head += '[id=%s] ' % msg_id
+    if re_ref:
+        head += '[re=%s] ' % re_ref
+    if sig:
+        head += '[sig=%s] ' % sig
+    if to:
+        if isinstance(to, (list, tuple)):
+            to_str = ','.join(to)
+        else:
+            to_str = str(to)
+        head += '[致=%s] ' % to_str
+    return head + msg.rstrip('\n') + '\n\n'
+
+
 def append_one(path, kind, title, msg, author='未标', to=None,
                msg_id=None, re_ref=None, sig=None, now=None, author_id=None,
                unregistered=False, root=None):
@@ -323,36 +356,9 @@ def append_one(path, kind, title, msg, author='未标', to=None,
         # daybook.py index/baseline (the errors.py ruling); runtime refusals stay 6.
         raise errors.ConfigError('卷配置指向目录（%s）·不是卷文件' % path)
     limit = get_pipe_buf(path)
-    now = now or time.strftime('%Y-%m-%d %H:%M:%S')  # W-75 修⑥：分钟⇒秒（心跳 alive 判定需秒级）· W-75 fix ⑥: minutes ⇒ seconds (heartbeat alive check needs second resolution)
-    head = '[%s] [%s] [%s] [%s] ' % (now, kind, title, author)
-    if author_id:
-        head += '[id=%s] ' % author_id
-    try:
-        from instance import token as _inst_token
-        _inst = _inst_token(root)
-    except Exception:                                # noqa: BLE001
-        _inst = None
-    if _inst:
-        # 实例号随条目落卷：同身份两份指向同一 root 时，读取侧可据此告警。
-        # The instance token lands with the entry, so readers can warn when two copies share a root.
-        head += '[实例=%s] ' % _inst
-    if unregistered:
-        head += '[未注册] '
-    if msg_id:
-        head += '[id=%s] ' % msg_id
-    if re_ref:
-        head += '[re=%s] ' % re_ref
-    if sig:
-        head += '[sig=%s] ' % sig
-    if to:
-        if isinstance(to, (list, tuple)):
-            to_str = ','.join(to)
-        else:
-            to_str = str(to)
-        head += '[致=%s] ' % to_str
-    tail = '\n\n'
-    body = msg.rstrip('\n')
-    rec = head + body + tail
+    rec = build_entry(kind, title, msg, author=author, to=to,
+                      author_id=author_id, unregistered=unregistered,
+                      msg_id=msg_id, re_ref=re_ref, sig=sig, now=now, root=root)
     b = rec.encode('utf-8')
     # 所有账本写路径统一锁账本根（子目录卷、软链卷也争同一把锁）
     # Every ledger write path locks the ledger root (sub-directory and symlinked volumes contend too)

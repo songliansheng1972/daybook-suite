@@ -195,7 +195,10 @@ PACKAGES = {
                 'cross_ref.py',
                 # v3.1：多级目录下钻（璇玑侧 multi_query/resources）所需·本包含 daybook.py 全体
                 # v3.1: required for multi-level directory drilling (Xuanji-side multi_query/resources) · this package includes all of daybook.py
-                'daybook_multidx.py'],
+                'daybook_multidx.py',
+                # 4.0.8：值守端进程内客户端（append_raw / reserve / burn / refresh_head）
+                # 4.0.8: in-process watch client (append_raw / reserve / burn / refresh_head)
+                'watch_client.py'],
         'conf_rename': [
             # #314-C·mcp 包样板 conf·改名拷为 daybook.conf·不污染源真账 daybook.conf
             # #314-C · mcp package sample conf · copied with rename to daybook.conf · does not pollute the source's real daybook.conf ledger

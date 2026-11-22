@@ -139,6 +139,27 @@ def _load_conf():
     return _mr._load_conf()
 
 
+def _watch_conf():
+    """[watch] 有 socket 才启用值守端；没有 = 单机直写。无自动降级。
+    Watch is enabled only when [watch] has a socket; absent = direct local write.
+    There is no automatic fallback."""
+    w = _load_conf().get('watch') or {}
+    sock = str(w.get('socket') or '').strip()
+    if not sock:
+        return None
+    sock = os.path.expanduser(sock)
+    if not os.path.isabs(sock):
+        sock = os.path.join(_root(), sock)
+    tok = os.path.expanduser(str(w.get('token_file') or '~/.daybook/token').strip())
+    if not os.path.isabs(tok):
+        tok = os.path.join(_root(), tok)
+    try:
+        timeout = float(w.get('timeout') or 30)
+    except (TypeError, ValueError):
+        timeout = 30.0
+    return {'socket': sock, 'token_file': tok, 'timeout': timeout}
+
+
 def _verify_agent(agent_id, signature, payload, force=True):
     """G3 身份校验（P1-1·监理 r3 修复）。
     - force=True（写工具）：必须 agent_id+signature·缺任一即抛·不允许匿名
@@ -779,6 +800,29 @@ def call_tool(name, args, agent_id=None, signature=None):
             # Record the signature to the sidecar first · if that fails the volume is untouched (post-hoc verifiability guaranteed)
             _record_signature('daybook_append', agent_id, signature, payload,
                               volume=vol, tag=tag, subtag=subtag, to=to or '', ts=ts)
+            watch = _watch_conf()
+            if watch:
+                # raw 透传：璇玑只拼字节、验签；值守端只代持单写者身份与锁。
+                # Raw passthrough: Xuanji renders and verifies; watchd only holds writer identity/lock.
+                entry = _dba.build_entry(tag, subtag, content, author=author_slot,
+                                         to=to, author_id=agent_id, root=_root())
+                if os.path.exists(full_path) and os.path.getsize(full_path):
+                    with open(full_path, 'rb') as f:
+                        f.seek(-1, os.SEEK_END)
+                        if f.read(1) != b'\n':
+                            entry = '\n' + entry
+                import watch_client as _wc
+                try:
+                    resp = _wc.append_raw(watch['socket'], watch['token_file'], vol,
+                                          entry, timeout=watch['timeout'])
+                except _wc.WatchError as exc:
+                    raise RuntimeError('值守端写入失败（未回落本地直写）：%s %s'
+                                       % (exc.code, exc.message)) from None
+                _audit('append', agent_id,
+                       'vol=%s tag=%s to=%s → watch offset=%s len=%s'
+                       % (vol, tag, to or '广播', resp.get('offset'), resp.get('length')))
+                return _tool_ok('appended to %s (offset=%s length=%s)'
+                                % (vol, resp.get('offset'), resp.get('length')))
             # 调 daybook_append.append_one 原子写·传 to
             # call daybook_append.append_one for an atomic write · passing `to`
             rc = _dba.append_one(full_path, tag, subtag, content, author=author_slot,

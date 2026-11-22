@@ -1370,6 +1370,9 @@ class Writer(threading.Thread):
         if op == 'append':
             res = self._append(req)
             job['post'] = self.volumes[req['volume']]
+        elif op == 'append_raw':
+            res = self._append_raw(req)
+            job['post'] = self.volumes[req['volume']]
         elif op == 'reserve':
             res = self._reserve(req)
         elif op == 'burn':
@@ -1391,6 +1394,14 @@ class Writer(threading.Thread):
                 raise WatchError('E_BAD_FRAME', '缺字段 %s' % k)
         if not IDEM_RE.match(str(req.get('idem') or '')):
             raise WatchError('E_BAD_FRAME', 'idem 须 16–64 字符 [A-Za-z0-9_-]')
+
+    def _validate_raw(self, req):
+        if not str(req.get('entry') or ''):
+            raise WatchError('E_BAD_FRAME', '缺字段 entry')
+        if not IDEM_RE.match(str(req.get('idem') or '')):
+            raise WatchError('E_BAD_FRAME', 'idem 须 16–64 字符 [A-Za-z0-9_-]')
+        if not str(req.get('body_sha256') or ''):
+            raise WatchError('E_BAD_FRAME', '缺字段 body_sha256')
 
     def _append(self, req):
         vs = self._volume(req)
@@ -1572,6 +1583,117 @@ class Writer(threading.Thread):
             with contextlib.suppress(OSError):
                 os.close(rwfd)
 
+    def _append_raw(self, req):
+        """raw 透传：只写调用方给的整条字节，不拼头、不猜格式、不回条号。
+        Raw passthrough: write the caller's full entry bytes; never render, parse, or report a number."""
+        vs = self._volume(req)
+        if vs.fatal:
+            raise WatchError(vs.fatal_code, vs.fatal)
+        self._validate_raw(req)
+        idem = str(req['idem'])
+        entry_b = str(req['entry']).encode('utf-8')
+        if not entry_b.endswith(b'\n'):
+            raise WatchError('E_BAD_FRAME', 'entry 必须以换行结尾')
+        body_sha = sha256_hex(entry_b)
+        if req['body_sha256'] != body_sha:
+            raise WatchError('E_CHECKSUM', 'body_sha256 不符')
+        dup = self.receipts.get((vs.name, idem))
+        if dup:
+            seen = dup.get('body_sha256') or self.idem_sha.get((vs.name, idem))
+            if seen and seen != body_sha:
+                raise WatchError(
+                    'E_IDEM_CONFLICT',
+                    '同 idem 不同整条字节（原 %s… 现 %s…）·本次零写'
+                    % (seen[:12], body_sha[:12]))
+            out = dict(dup)
+            out['dup'] = True
+            return ok(out)
+        old_sha = self.idem_sha.get((vs.name, idem))
+        if old_sha and old_sha != body_sha:
+            raise WatchError('E_IDEM_CONFLICT',
+                             '同 idem 不同整条字节（原 %s… 现 %s…）·本次零写'
+                             % (old_sha[:12], body_sha[:12]))
+        if req.get('base_digest'):
+            cur = 'sha256:' + vs.digest
+            if req['base_digest'] != cur:
+                raise WatchError('E_STALE', '卷指纹不符', current_digest=cur,
+                                 current_size=vs.size)
+
+        self._raise_replaced(vs)
+        pad = b'\n' if (vs.size > 0 and not vs.last_byte_nl) else b''
+        payload = pad + entry_b
+        if len(payload) > self.max_entry:
+            raise WatchError('E_TOO_LARGE', '整条超 max_entry=%d' % self.max_entry)
+        entry_sha = sha256_hex(payload)
+        digest_prev = vs.digest
+        digest_after = chain_digest(digest_prev, entry_sha)
+        at = _now_iso()
+        intent = {
+            't': 'I', 'idem': idem, 'vol': vs.name, 'no': None, 'line': None,
+            'pre_size': vs.size, 'len': len(payload),
+            'entry_sha256': entry_sha, 'line_sha256': None,
+            'digest_prev': digest_prev, 'digest_after': digest_after,
+            'body_sha256': body_sha, 'body_bytes': len(entry_b),
+            'attachment': None, 'ticket': None, 'at': at,
+        }
+        self._journal_append(intent)
+
+        rwfd = None
+        try:
+            with self._gate_scope(vs, req.get('intent')):
+                rwfd = self._open_rw(vs)
+                vs.lr.write(vs.rel, payload, mode=safeio.WriteMode.APPEND_CREATE,
+                            pad_newline=False)
+        except Exception as exc:                      # noqa: BLE001
+            self._rollback(vs, intent['pre_size'], exc, idem, fd=rwfd)
+            if rwfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(rwfd)
+            raise WatchError('E_VOL_READONLY', '写卷失败：%s' % exc)
+
+        try:
+            back = os.pread(rwfd, len(payload), intent['pre_size'])
+            if sha256_hex(back) != entry_sha:
+                vs.fatal_code = 'E_SELFCHECK'
+                vs.fatal = '写后自检失败：%s 偏移 %d' % (vs.name, intent['pre_size'])
+                self._rollback(vs, intent['pre_size'], vs.fatal, idem, fd=rwfd)
+                raise WatchError('E_SELFCHECK', vs.fatal)
+            if self._root_replaced(vs):
+                why = '账本根（%s）在写入期间被 mv 走/替换' % vs.root.label
+                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
+                vs.fatal_code = 'E_ROOT_REPLACED'
+                vs.fatal = why
+                raise WatchError('E_ROOT_REPLACED', why)
+            if self._root_replaced(vs) or self._volume_replaced(vs):
+                why = '账本根/卷在回执发出前被替换：%s' % vs.name
+                self._rollback(vs, intent['pre_size'], why, idem, fd=rwfd)
+                self._scan(vs)
+                vs.fatal_code = 'E_ROOT_REPLACED'
+                vs.fatal = why
+                raise WatchError('E_ROOT_REPLACED', why)
+
+            vs.size = intent['pre_size'] + len(payload)
+            vs.total_nl += payload.count(b'\n')
+            vs.total_entries += 1
+            vs.last_byte_nl = payload.endswith(b'\n')
+            vs.digest = digest_after
+            receipt = {
+                'ok': True, 'v': PROTO_V, 'idem': idem, 'volume': vs.name,
+                'offset': intent['pre_size'], 'length': len(payload),
+                'entry_sha256': entry_sha,
+                'body_sha256': body_sha,
+                'vol_size': vs.size,
+                'vol_digest': 'sha256:' + digest_after,
+                'vol_digest_prev': 'sha256:' + digest_prev,
+                'fsync': True, 'dup': False, 'committed_at': at,
+            }
+            self.receipts[(vs.name, idem)] = receipt
+            self.idem_sha[(vs.name, idem)] = body_sha
+            return ok(receipt)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(rwfd)
+
     def _attachment(self, vs, req, body_b, no, line):
         if len(body_b) <= self.max_body:
             return None, body_b.decode('utf-8')
@@ -1734,7 +1856,7 @@ def handle_request(app, req):
         raise WatchError('E_UNAUTH', 'token 缺失或错误')
     op = req.get('op')
     w = app.writer
-    if op in ('append', 'reserve', 'burn'):
+    if op in ('append', 'append_raw', 'reserve', 'burn'):
         job = {'op': op, 'req': req, 'event': threading.Event(), 'result': None}
         try:
             w.q.put_nowait(job)

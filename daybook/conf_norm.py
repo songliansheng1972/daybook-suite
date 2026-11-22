@@ -45,7 +45,7 @@ FIELD_ALIAS = {
 # 认得的节名（归一后）。归一负责认对；这里负责「认不出就报」。
 # Recognised section names (post-normalisation). Normalisation recognises; this set reports.
 KNOWN_SECTIONS = frozenset((
-    'volumes', 'entries', 'rules', 'index', 'trigger', 'multilevel', 'hooks',
+    'volumes', 'entries', 'rules', 'index', 'trigger', 'multilevel', 'hooks', 'watch',
 ))
 
 

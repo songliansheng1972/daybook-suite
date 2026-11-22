@@ -229,6 +229,44 @@ def test_root_swap():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_append_raw():
+    """raw 透传：整条字节原样落卷；回执不报条号；idem 按整条字节去重/冲突。"""
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['demo']['path']
+        entry = '[2026-11-22 10:00] [报] [raw] [皮特] raw-body\n\n'
+        h = sha256_hex(entry)
+        r = wc.request(ns, {'op': 'append_raw', 'idem': h, 'volume': 'demo',
+                            'entry': entry, 'body_sha256': h})
+        check('raw 回执不报条号', 'no' not in r and 'line' not in r and 'cite' not in r, r)
+        check('raw 回执 offset/length/entry_sha256',
+              r.get('offset') == 0 and r.get('length') == len(entry.encode('utf-8'))
+              and r.get('entry_sha256') == h, r)
+        check('raw 字节原样落卷', open(vol, 'rb').read() == entry.encode('utf-8'))
+        size0 = os.path.getsize(vol)
+        r2 = wc.request(ns, {'op': 'append_raw', 'idem': h, 'volume': 'demo',
+                             'entry': entry, 'body_sha256': h})
+        check('raw 同 idem 同字节 ⇒ dup 且零写',
+              r2.get('dup') is True and os.path.getsize(vol) == size0, r2)
+        other = '[2026-11-22 10:01] [报] [raw] [皮特] other\n\n'
+        try:
+            wc.request(ns, {'op': 'append_raw', 'idem': h, 'volume': 'demo',
+                            'entry': other, 'body_sha256': sha256_hex(other)})
+            code = 'OK'
+        except WatchError as exc:
+            code = exc.code
+        check('raw 同 idem 不同字节 ⇒ E_IDEM_CONFLICT 且零写',
+              code == 'E_IDEM_CONFLICT' and os.path.getsize(vol) == size0, code)
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_client_idem_reuse():
     """回执丢失后同会话重试：同一 args 复用 idem，只落一条；--idem 原样生效。"""
     tmp, cfg, cfg_path, ns = make_env()
@@ -1733,6 +1771,7 @@ def main():
 
     test_journal_corruption()
     test_root_swap()
+    test_append_raw()
     test_client_idem_reuse()
     test_idem_conflict()
     test_journal_complete_tail_loss()

@@ -772,6 +772,41 @@ def test_heartbeat_alive(tmp_root):
                r.stdout + r.stderr)
 
 
+def test_append_watch_no_fallback():
+    """值守端不可达 ⇒ isError，且卷不变；绝不回落本地直写。
+    Unreachable watchd ⇒ isError and the volume is unchanged; never fall back to a local write."""
+    tmp_root = _setup_tmp_root()
+    try:
+        os.environ['DAYBOOK_ROOT'] = tmp_root
+        token = os.path.join(tmp_root, 'watch.token')
+        with open(token, 'w', encoding='utf-8') as f:
+            f.write('test-token\n')
+        os.chmod(token, 0o600)
+        with open(os.path.join(tmp_root, 'daybook.conf'), 'a', encoding='utf-8') as f:
+            f.write('\n[watch]\nsocket=%s\ntoken_file=%s\n'
+                    % (os.path.join(tmp_root, 'no-such.sock'), token))
+        aid, sec = _register_test_agent(tmp_root, '值守测试')
+        content = '值守不可达不得回落'
+        sig, ts = _append_sig(sec, '测试MCP', 'W1', content=content)
+        path = os.path.join(tmp_root, '测试MCP.txt')
+        before = open(path, 'rb').read()
+        out, _err = _rpc([{'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                          'params': {'name': 'daybook_append',
+                                     'arguments': {'volume': '测试MCP', 'tag': 'W1',
+                                                   'author': aid, 'content': content,
+                                                   'agent_id': aid, 'signature': sig, 'ts': ts}}}])
+        if not out:
+            return _ok('W1 值守不可达 ⇒ isError + E_NO_DAEMON 且零写', False, str(_err))
+        r = out[0].get('result', {})
+        text = r.get('content', [{}])[0].get('text', '')
+        after = open(path, 'rb').read()
+        return _ok('W1 值守不可达 ⇒ isError + E_NO_DAEMON 且零写',
+                   r.get('isError') is True and 'E_NO_DAEMON' in text
+                   and '未回落本地直写' in text and after == before, text)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def main():
     print('=== W-DB-023-G2 MCP 接口验收测试（修复版 r2）===')
     global ROOT
@@ -804,6 +839,7 @@ def main():
     results.append(('F1 未注册收件人拒', test_append_to_unknown_rejected(tmp_root)))
     results.append(('F2 已读未读', test_unread_mark_read(tmp_root)))
     results.append(('F3 心跳+探活', test_heartbeat_alive(tmp_root)))
+    results.append(('W1 值守不可达不回落', test_append_watch_no_fallback()))
     results.append(('零依赖', test_zero_deps()))
 
     print('=== 总验收 ===')
