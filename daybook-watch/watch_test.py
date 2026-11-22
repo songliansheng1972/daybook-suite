@@ -6,6 +6,7 @@
 - 幂等、附件、发票、并发、杀进程重启、半行
 用法：python3 daybook-watch/watch_test.py
 """
+import importlib.util
 import json
 import os
 import queue
@@ -783,6 +784,84 @@ def test_refresh_head():
               r2.get('ok') is True and r2.get('offset') == old_size
               and os.path.getsize(vol) > old_size
               and ok2 is True, (r2, ok2, why2))
+    finally:
+        if p is not None:
+            p.send_signal(signal.SIGTERM)
+            p.wait(10)
+        log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_head_legacy_pointer():
+    """老 412 B 头：指路文案固定、长度恒 412；落 0/1/3 条逐字节相同，连刷两次不报 E_HEAD_LEN。"""
+    gate, gate_path = _real_gate()
+    if gate is None:
+        return check('老卷指路头', False, '未找到 %s' % gate_path)
+    shua_path = os.path.join(os.path.dirname(os.path.dirname(HERE)), '工具', '刷卷首.py')
+    if not os.path.exists(shua_path):
+        return check('老卷指路头', False, '未找到 %s' % shua_path)
+    spec = importlib.util.spec_from_file_location('qjz_shua_t', shua_path)
+    shua = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shua)
+
+    tmp, cfg, cfg_path, ns = make_env()
+    p = None
+    try:
+        cfg['gate_module'] = gate_path
+        cfg['gate_state'] = os.path.join(tmp, 'gate_state.json')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        p, log = start_daemon(tmp, cfg_path)
+        vol = cfg['volumes']['yj']['path']
+
+        def do_refresh():
+            pl = shua.plan(vol)
+            if pl.get('status') == 'error':
+                raise RuntimeError(pl.get('msg'))
+            if pl.get('status') != 'noop':
+                wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                                'idem': os.urandom(16).hex(),
+                                'head': pl['block'],
+                                'head_len': pl['old_head_len']})
+            return _head_block(vol)
+
+        h0 = do_refresh()
+        old_len = len(h0)
+        h1 = h0
+        h3 = h0
+        for i in range(1, 4):
+            append(ns, 'yj', '报', '指路%d' % i, '皮特', 'ptr-%d' % i)
+            h = do_refresh()
+            if i == 1:
+                h1 = h
+            if i == 3:
+                h3 = h
+            st = gate.read_state(cfg['gate_state'])
+            ok, why = gate.verify(vol, state=st)
+            check('老卷指路头·落 %d 条后 %d B、verify PASS' % (i, old_len),
+                  len(h) == old_len and ok is True, (len(h), ok, why))
+        text = h3.decode('utf-8')
+        p3, p4 = text.split('\n')[2:4]
+        check('老卷指路头·0/1/3 条逐字节相同',
+              h0 == h1 == h3, (len(h0), len(h1), len(h3)))
+        check('老卷指路头·第 3/4 行无数字统计',
+              not re.search(r'\d', p3) and not re.search(r'\d', p4)
+              and not re.search(r'(条目头\s*\d|卷尾\s*#\d|号域\s*#\d|卷身\s*\d)', text),
+              (p3, p4))
+
+        base = h3
+        variant = base.replace(b'yj', b'qj', 1)
+        r1 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': base.decode('utf-8'), 'head_len': old_len})
+        r2 = wc.request(ns, {'op': 'refresh_head', 'volume': 'yj',
+                             'idem': os.urandom(16).hex(),
+                             'head': variant.decode('utf-8'), 'head_len': old_len})
+        ok2, why2 = gate.verify(vol, state=gate.read_state(cfg['gate_state']))
+        check('老卷指路头·连刷两次（内容不同）不报 E_HEAD_LEN',
+              r1.get('head_bytes') == old_len and r2.get('head_bytes') == old_len
+              and len(_head_block(vol)) == old_len and ok2 is True,
+              (r1, r2, ok2, why2))
     finally:
         if p is not None:
             p.send_signal(signal.SIGTERM)
@@ -2497,6 +2576,7 @@ def main():
     test_repair_old_prefix()
     test_repair_retry_same_idem()
     test_refresh_head()
+    test_refresh_head_legacy_pointer()
     test_refresh_head_replace()
     test_refresh_head_unknown()
     test_refresh_head_sha()
