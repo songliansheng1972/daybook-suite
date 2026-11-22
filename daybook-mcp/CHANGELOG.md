@@ -45,21 +45,30 @@
   `watch_test.py` 的 `test_repair_stale_external_change`。回执无回执或重启重建时
   `offset=null`，带 `offset_reason=no_receipt`，`null` 不等于没落条。
 - 支持边界已写进 `README.mcp.md`：窗口 A（chmod 444 后、账态写入前 kill -9）重启不自动重立
-  账态，`--verify` 红；没有回执指纹，`repair_state` 只会 `E_STALE`，**只有下一条 append**
-  会重立账态。
+  账态，`--verify` 红；但 journal 末条 `I` 自带 `digest_after`，用它调 `repair_state` 可
+  `repaired=true`（该值出自值守端自己的账，不构成外部独立证据），下一条 append 也会重立账态。
 - **格 2 补登 2**：`repair_state` 重放 journal 时增加卷首前缀核对——首条 `I` 的
   `pre_size > 0` 时，必须 `sha256(当前卷[0:pre]) == digest_prev`；否则 `E_STALE`。
   实测老卷前 300 B + journal 从 300 起：未改前缀 `repaired=true`、`offset=300`、verify PASS；
   改前缀同长度后 `E_STALE`、账态不动。`I`/`A` 改为按行序把 A 配到前面的 I，同 idem 的
   成功重试不再被全局中止集合误杀：`I–A–I` 构造 repair 可用且 verify PASS。
-  窗口 A 文档改为「只有下一条 append 会重立账态」。
+  （窗口 A 的「只会 `E_STALE`」说法在补登 4 纠正。）
 - **格 2 补登 3**：`repair_state` 只认 **journal 重放出的链指纹**——请求 `vol_digest` 必须
   等于 `_chain_matches_disk` 由 journal 的 `digest_prev/entry_sha256` 重算出的链值，否则
   `E_STALE`；删掉「等于当前文件 sha 也放行」的分支。`E_STALE` 的 `current_digest` 仍回
   当前文件 sha，仅作比对信息，不是通行证。实测：正常回执链值 `repaired=true`（卷 411→473，
   `vol_digest=sha256:787b0835…`）；外部追加后再递当前文件 sha `sha256:6019a1e9…` ⇒
-  `E_STALE`、账态一字不动、`verify` 仍红；递旧回执链值同样 `E_STALE`。窗口 A 仍无后门。
-  报文原话：「核对的是 journal 重放出的链指纹，不是当前文件哈希」。
+  `E_STALE`、账态一字不动、`verify` 仍红；递旧回执链值同样 `E_STALE`。
+  报文原话：「核对的是 journal 重放出的链指纹，不是当前文件哈希」。补登 4 补充边界：窗口 A
+  可用 journal 末条 `digest_after` 修复；journal 与卷一起改会自洽通过，`repair_state`
+  不是防篡改机制。
+- **格 2 补登 4（文档纠错）**：实测两件事——① 窗口 A 之后 journal 末条 `I` 的 `digest_after`
+  存在，拿它调 `repair_state` 得 `repaired=true`，旧文档「窗口 A 只会 `E_STALE`」是错的；
+  ② 外部改卷后再往 journal 自造一条自洽的 `I`、递重算链值 ⇒ `repaired=true`、verify 转绿。
+  这套只防「改卷不改账」，不防「卷和账一起改」。`README.mcp.md` 与盒内同源 README 已改写：
+  合法输入是 journal 重放链值（正常来自回执；窗口 A 取自 journal 末条 `digest_after`，值出自
+  值守端自己的账，不构成外部独立证据）；`repair_state` **不是防篡改机制**，只保证账态与当前
+  卷字节、journal 链条自洽；恢复「核对的是当前卷字节，不证明回执之后没被外部改过」。
 - 实跑读数：444 号卷连续 3 条，卷长 472 → 533 → 594 B，账态 `size` 同长、
   `sha256` 同卷、`mode=0o444`，`gate.verify` 逐条 `True`，无哨兵；账态写失败注入
   `E_GATE_STATE` 后卷仍 594 B、账态未变、立即 `verify` 仍 `PASS`；第 4 条后 657 B。
@@ -69,6 +78,9 @@
 - 本格读数：p0 13/13；mcp_test 25/25；orch_fixes 16/16；源树 guard 0 红 / 688 项
   （PASS 688；跳过 18 项不计入）；盒内 guard 0 红（8/8 杀死）；`pack.py` 3 包、
   `pack_pypi.py` 三包逐一 `--verify` 全同；path_leak 275 件 0 命中；watch_test 全部通过。
+  补登 4 只改文档，复跑最小集：watch_test 全部通过；源树 guard 0 红 / 688 项（跳 18）；
+  `pack.py --verify` 3 包、`pack_pypi.py --verify` 三包全同；path_leak 275 件 0 命中。
+  其余读数沿用 `58907e9`：p0 13/13、mcp_test 25/25、orch 全绿、盒内 guard 8/8。
 
 ## v4.0.6 · 2026-11-18
 
